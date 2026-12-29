@@ -1,4 +1,4 @@
-//! Dialing a listed peer: connect, handshake, link, and redial with backoff once the link ends.
+//! Dialing a listed peer: connect, handshake, link, and redial once the link ends, backing off until a link settles.
 //!
 //! Each listed `host:port` is resolved once; Task 8 re-resolves names.
 
@@ -51,7 +51,10 @@ pub(super) async fn dial(mesh: Arc<Mesh>, entry: PeerEntry) {
         };
         match handshake::dial(&mut socket, &mesh.identity, timing.handshake_timeout).await {
             // This address is this server's own...
-            Err(Refusal::Myself) => return,
+            Err(Refusal::Myself) => {
+                mesh.reached_itself();
+                return;
+            }
             Err(refusal) => {
                 mesh.log.record(|| Activity::HandshakeRefused {
                     address,
@@ -60,13 +63,15 @@ pub(super) async fn dial(mesh: Arc<Mesh>, entry: PeerEntry) {
                 sleep(failed(&mut backoff)).await;
             }
             Ok(peer) => {
-                backoff = timing.backoff_min;
                 // In its own task, so that stopping the dialer closes the link as stopping the server does...
                 let link = Arc::clone(&mesh).link(socket, peer.node.clone(), address);
                 let settled = tokio::spawn(link).await.unwrap_or(false);
                 // Another link to the same node may have settled instead; redial once it's gone...
                 mesh.peers.unlinked(&peer.node).await;
-                if !settled {
+                // A dialer refused again and again as a duplicate backs off as any other...
+                if settled {
+                    backoff = timing.backoff_min;
+                } else {
                     sleep(failed(&mut backoff)).await;
                 }
             }

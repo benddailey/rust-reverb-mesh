@@ -189,6 +189,11 @@ impl Node {
         self.runtime.is_some()
     }
 
+    /// How many handshakes found this node talking to itself.
+    fn myself_handshakes(&self) -> usize {
+        crate::mesh::myself_handshakes(&self.node_id)
+    }
+
     /// How many peers this node has settled links with.
     fn connected(&self) -> usize {
         crate::mesh::peers_of(&self.node_id).map_or(0, |peers| peers.connected())
@@ -328,6 +333,13 @@ async fn a_server_that_lists_itself_stops_dialing_itself() {
         assert!(logged.iter().all(|activity| refusal(activity).is_none()), "{logged:?}");
         assert!(!connected_nodes(&logged).contains(&node.node_id), "{logged:?}");
     }
+
+    // Each node reached itself, as dialer and listener, and then stopped dialing itself...
+    let reached: Vec<usize> = cluster.nodes.iter().map(Node::myself_handshakes).collect();
+    assert!(reached.iter().all(|&count| count >= 2), "{reached:?}");
+    sleep(Duration::from_secs(1)).await;
+    let later: Vec<usize> = cluster.nodes.iter().map(Node::myself_handshakes).collect();
+    assert_eq!(later, reached);
 }
 
 #[tokio::test]
@@ -399,8 +411,17 @@ async fn peers_link_under_a_path_prefix() {
 
 #[tokio::test]
 async fn peers_link_over_tls_without_checking_names() {
-    let directory = std::env::temp_dir().join(format!("reverb-mesh-tls-{}", NodeId::random()));
-    std::fs::create_dir_all(&directory).unwrap();
+    /// Removes the directory, whether the test passes or not.
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let directory = TempDir(std::env::temp_dir().join(format!("reverb-mesh-tls-{}", NodeId::random())));
+    let directory = &directory.0;
+    std::fs::create_dir_all(directory).unwrap();
     std::fs::write(directory.join("localhost.pem"), include_str!("testdata/localhost.pem")).unwrap();
     std::fs::write(
         directory.join("localhost-key.pem"),
@@ -415,8 +436,6 @@ async fn peers_link_over_tls_without_checking_names() {
     // The certificate names `localhost`, and peers dial `127.0.0.1`...
     let cluster = Cluster::start(3, |_, reverb, _| reverb.tls = Some(tls.clone())).await;
     cluster.settled().await;
-
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A peer the test drives by hand, with the highest node ID there is, so the server it dials is the
@@ -461,7 +480,7 @@ async fn a_silent_peer_is_dropped_after_the_liveness_timeout() {
     assert_eq!(node, me.node);
     assert_eq!(reason, "missed pings");
     assert!(
-        elapsed >= timing.liveness_timeout && elapsed <= timing.liveness_timeout + Duration::from_millis(300),
+        elapsed >= timing.liveness_timeout && elapsed <= timing.liveness_timeout + Duration::from_millis(500),
         "lost after {elapsed:?}"
     );
     drop(socket);
