@@ -26,15 +26,16 @@ use axum::extract::{ConnectInfo, State};
 use axum::response::Response;
 use axum::routing::get;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
-use self::config::MeshSettings;
+use self::config::{MeshSettings, PeerEntry};
 use self::handshake::{Identity, Refusal};
 pub(crate) use self::peers::Peers;
 use self::socket::PeerSocket;
 use self::wire::Envelope;
 use crate::config::reverb::Reverb;
-use crate::server::{Activity, App, Log};
+use crate::server::{Activity, App, Log, Readiness};
 
 /// A mesh node's identity: 32 random hex characters, new on every start.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -93,6 +94,8 @@ pub(crate) struct Mesh {
     tls: Option<Arc<rustls::ClientConfig>>,
     max_message_size: usize,
     log: Log,
+    /// What DNS and the handshakes say of the listed addresses.
+    directory: Mutex<dialer::Directory>,
     dialers: Mutex<Vec<AbortHandle>>,
     /// How many handshakes found this server talking to itself, on either side.
     #[cfg(test)]
@@ -131,6 +134,8 @@ impl Mesh {
             path => format!("/{path}"),
         };
 
+        let directory = Mutex::new(dialer::Directory::new(identity.node.clone()));
+
         Arc::new(Mesh {
             identity,
             settings,
@@ -141,6 +146,7 @@ impl Mesh {
             tls: reverb.tls.as_ref().map(|_| dialer::tls_config()),
             max_message_size: wire::max_message_size(reverb),
             log,
+            directory,
             dialers: Mutex::new(Vec::new()),
             #[cfg(test)]
             myself_handshakes,
@@ -151,13 +157,20 @@ impl Mesh {
         &self.identity.node
     }
 
-    /// Starts dialing every listed peer.
-    pub(crate) fn start(self: &Arc<Self>) {
+    /// Starts resolving and dialing the listed peers. `readiness` turns `Ready` once the first dials have ended, or
+    /// `ready_after` has passed, whichever comes first.
+    pub(crate) fn start(self: &Arc<Self>, readiness: &Arc<watch::Sender<Readiness>>) {
         let mut dialers = lock(&self.dialers);
-        for entry in &self.settings.peers {
-            let task = tokio::spawn(dialer::dial(Arc::clone(self), entry.clone()));
-            dialers.push(task.abort_handle());
-        }
+        let ready_after = self.settings.timing.ready_after;
+        let waiting = Arc::clone(readiness);
+        dialers.push(
+            tokio::spawn(async move {
+                tokio::time::sleep(ready_after).await;
+                dialer::ready(&waiting);
+            })
+            .abort_handle(),
+        );
+        dialers.push(tokio::spawn(dialer::resolve(Arc::clone(self), Arc::clone(readiness))).abort_handle());
     }
 
     /// Stops dialing and closes every link.
@@ -181,6 +194,24 @@ impl Mesh {
                 reason: refusal.to_string(),
             }),
         }
+    }
+
+    /// How many nodes this server has settled links with.
+    pub(crate) fn connected(&self) -> usize {
+        self.peers.connected()
+    }
+
+    /// Whether `node` is this server or has a settled link to it.
+    fn is_up(&self, node: &NodeId) -> bool {
+        *node == self.identity.node || self.peers.is_linked(node)
+    }
+
+    /// Logs an entry that didn't resolve.
+    fn resolve_failed(&self, entry: &PeerEntry, reason: String) {
+        self.log.record(|| Activity::ResolveFailed {
+            entry: format!("{}:{}", entry.host, entry.port),
+            reason,
+        });
     }
 
     /// Notes a handshake that reached this server itself; tests count them.

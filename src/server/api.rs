@@ -6,16 +6,16 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{FromRequest, FromRequestParts, Path, Request};
+use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use indexmap::IndexMap;
 use md5::{Digest, Md5};
 use serde_json::{Map, Value, json};
 
-use super::Shared;
 use super::app::{App, UsersError};
 use super::channel::Info;
+use super::{Readiness, Shared};
 use crate::crypt::hmac;
 
 /// How far a request's `auth_timestamp` may be from the server's clock, in seconds.
@@ -249,6 +249,20 @@ pub(super) async fn terminate_user(Path((_, user)): Path<(String, String)>, sign
 /// `GET /up`: answers as long as the server runs.
 pub(super) async fn health() -> Response {
     Json(json!({ "health": "OK" })).into_response()
+}
+
+/// Mesh addition. `GET /ready`: answers 200 once the server has its peers, and 503 before that and while it drains,
+/// for a load balancer's health check.
+pub(super) async fn ready(State(shared): State<Arc<Shared>>) -> Response {
+    let ready = *shared.readiness.borrow() == Readiness::Ready;
+    let peers = shared.mesh.as_ref().map_or(0, |mesh| mesh.connected());
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+
+    (status, Json(json!({ "ready": ready, "peers": peers }))).into_response()
 }
 
 /// Validation errors for an event's fields, in the shape and wording of a `422` response from

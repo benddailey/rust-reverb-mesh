@@ -55,10 +55,24 @@ struct Shared {
     apps: Vec<Arc<App>>,
     /// Mesh addition: this server's links to its peers, when scaling is on.
     mesh: Option<Arc<Mesh>>,
+    /// Mesh addition: whether `/ready` answers 200. Task 12 sends `Draining` through it when a clean shutdown
+    /// begins; the mesh only ever moves it from `Starting` to `Ready`.
+    readiness: Arc<watch::Sender<Readiness>>,
     /// Becomes `true` when the server stops, which closes every connection.
     shutdown: watch::Sender<bool>,
     /// The turns connections take to write while a broadcast reaches many of them.
     writers: Arc<Writers>,
+}
+
+/// Mesh addition: whether the server takes new connections, as `/ready` tells a load balancer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Readiness {
+    /// Waiting for the first round of peer dials.
+    Starting,
+    Ready,
+    /// A clean shutdown has begun. Task 12 sets it.
+    #[allow(dead_code)]
+    Draining,
 }
 
 /// The server's [`Writers`]. Connections take turns once nearly every CPU is busy writing, which
@@ -115,16 +129,22 @@ async fn serve(
             log.clone(),
         )
     });
+    // Without scaling there are no peers to wait for...
+    let readiness = Arc::new(watch::Sender::new(match mesh {
+        Some(_) => Readiness::Starting,
+        None => Readiness::Ready,
+    }));
     let shared = Arc::new(Shared {
         apps,
         mesh,
+        readiness,
         shutdown: watch::Sender::new(false),
         writers: Arc::new(writers()),
     });
     let closing = Arc::clone(&shared);
     let router = router(Arc::clone(&shared), settings, front).into_make_service_with_connect_info::<SocketAddr>();
     if let Some(mesh) = &shared.mesh {
-        mesh.start();
+        mesh.start(&shared.readiness);
     }
     let stopped = async move {
         stop.await;
@@ -172,6 +192,8 @@ fn router(shared: Arc<Shared>, settings: &Reverb, front: &Front) -> Router {
             post(api::terminate_user),
         )
         .route("/up", get(api::health))
+        // Mesh addition: what a load balancer health-checks...
+        .route("/ready", get(api::ready))
         .layer(DefaultBodyLimit::max(settings.max_request_size))
         .with_state(shared);
 
@@ -259,6 +281,17 @@ pub(crate) enum Activity {
         node: NodeId,
         what: String,
     },
+    /// A listed name that didn't resolve, or resolved to nothing.
+    ResolveFailed {
+        entry: String,
+        reason: String,
+    },
+    /// An address answered as another node while the node that answered there before is still up.
+    AddressChangedNode {
+        address: SocketAddr,
+        before: NodeId,
+        after: NodeId,
+    },
 }
 
 impl Activity {
@@ -271,6 +304,8 @@ impl Activity {
                 | Self::HandshakeRefused { .. }
                 | Self::PeerOverflow { .. }
                 | Self::PeerIgnored { .. }
+                | Self::ResolveFailed { .. }
+                | Self::AddressChangedNode { .. }
         )
     }
 }
@@ -324,6 +359,11 @@ impl std::fmt::Display for Activity {
                 write!(f, "Peer `{node}` fell behind and its queue filled; closing the link.")
             }
             Self::PeerIgnored { node, what } => write!(f, "Ignored {what} from peer `{node}`."),
+            Self::ResolveFailed { entry, reason } => write!(f, "Peer `{entry}` could not be resolved: {reason}."),
+            Self::AddressChangedNode { address, before, after } => write!(
+                f,
+                "{address} answered as node {after}, but node {before} answered there and is still up; is a load balancer listed in REVERB_SCALING?"
+            ),
         }
     }
 }

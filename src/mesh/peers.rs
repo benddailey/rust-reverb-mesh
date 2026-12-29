@@ -131,13 +131,16 @@ impl Peers {
     }
 
     /// How many nodes this node has a settled link with.
-    // Task 8's `/ready` reports it; until then only tests read it.
-    #[allow(dead_code)]
     pub(crate) fn connected(&self) -> usize {
         self.nodes()
             .values()
             .filter(|state| state.open_link().is_some())
             .count()
+    }
+
+    /// Whether this node has a settled link to `node`.
+    pub(crate) fn is_linked(&self, node: &NodeId) -> bool {
+        self.nodes().get(node).and_then(NodeState::open_link).is_some()
     }
 
     /// Settles a new link to `node`. As the arbiter, only when there's no settled link to it, and with `Settled`

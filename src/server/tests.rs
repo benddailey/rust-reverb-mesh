@@ -76,6 +76,7 @@ impl Server {
         let shared = Arc::new(Shared {
             apps: vec![Arc::new(App::new(settings, Log::default()))],
             mesh: None,
+            readiness: Arc::new(tokio::sync::watch::Sender::new(super::Readiness::Ready)),
             shutdown: tokio::sync::watch::Sender::new(false),
             writers: Arc::new(Writers::new(1, 0)),
         });

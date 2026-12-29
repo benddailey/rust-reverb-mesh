@@ -589,3 +589,155 @@ async fn each_server_in_a_cluster_serves_browsers_and_the_api() {
         json!({ "event": "OrderShipped", "channel": "orders", "data": { "id": 1 } })
     );
 }
+
+#[tokio::test]
+async fn a_name_resolving_to_the_servers_links_them() {
+    let cluster = Cluster::start(3, |_, _, mesh| {
+        // `localhost` resolves to 127.0.0.1, and maybe to ::1, where nothing listens...
+        for entry in &mut mesh.peers {
+            entry.host = "localhost".into();
+        }
+    })
+    .await;
+
+    cluster.settled().await;
+}
+
+/// A listener that accepts connections and never answers them.
+fn silent_peer() -> (std::net::TcpListener, PeerEntry) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    (
+        listener,
+        PeerEntry {
+            host: "127.0.0.1".into(),
+            port,
+        },
+    )
+}
+
+#[tokio::test]
+async fn ready_waits_for_the_first_dials() {
+    let (silent, entry) = silent_peer();
+    let mut cluster = Cluster::start(1, |_, _, mesh| {
+        mesh.peers.push(entry.clone());
+        mesh.timing.ready_after = Duration::from_millis(1000);
+        // The dial to the silent peer is still going when readiness gives up waiting for it...
+        mesh.timing.dial_timeout = Duration::from_secs(10);
+        mesh.timing.handshake_timeout = Duration::from_secs(10);
+    })
+    .await;
+    let node = &mut cluster.nodes[0];
+    let started = Instant::now();
+
+    assert_eq!(node.get("/ready").await, StatusCode::SERVICE_UNAVAILABLE);
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(node.get("/ready").await, StatusCode::SERVICE_UNAVAILABLE);
+    let deadline = started + Duration::from_millis(1200);
+    while node.get("/ready").await != StatusCode::OK {
+        assert!(Instant::now() < deadline, "not ready by ready_after + 200 ms");
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "ready before ready_after"
+    );
+    drop(silent);
+}
+
+#[tokio::test]
+async fn ready_once_the_first_dials_have_ended() {
+    let (silent, entry) = silent_peer();
+    let cluster = Cluster::start(2, |_, _, mesh| {
+        mesh.peers.push(entry.clone());
+        mesh.timing.ready_after = Duration::from_secs(30);
+        // The dial to the silent peer times out after 300 ms, and the others link at once...
+    })
+    .await;
+    let started = Instant::now();
+
+    let deadline = started + Duration::from_secs(3);
+    for node in &cluster.nodes {
+        while node.get("/ready").await != StatusCode::OK {
+            assert!(Instant::now() < deadline, "not ready once the first dials ended");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+    cluster.settled().await;
+    drop(silent);
+}
+
+#[tokio::test]
+async fn ready_reports_the_peers_and_sits_under_the_path_prefix() {
+    let cluster = Cluster::start(2, |_, reverb, _| reverb.path = "/reverb".into()).await;
+    cluster.settled().await;
+    let node = &cluster.nodes[0];
+
+    let response = reqwest::get(format!("{}/ready", node.base)).await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({ "ready": true, "peers": 1 })
+    );
+    assert_eq!(node.get("/ready").await, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn ready_is_immediate_without_scaling() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let reverb = Reverb {
+        apps: vec![Settings::new("app", "key", SECRET)],
+        ..Reverb::default()
+    };
+    tokio::spawn(async move {
+        let pending = std::future::pending();
+        serve(
+            listener,
+            &reverb,
+            &Front::default(),
+            None,
+            Log::default(),
+            None,
+            pending,
+        )
+        .await
+    });
+
+    let response = reqwest::get(format!("http://{address}/ready")).await.unwrap();
+
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({ "ready": true, "peers": 0 })
+    );
+}
+
+#[tokio::test]
+async fn a_name_that_does_not_resolve_is_logged_and_does_not_hold_up_readiness() {
+    let mut cluster = Cluster::start(1, |_, _, mesh| {
+        mesh.peers.push(PeerEntry {
+            host: "no-such-host.invalid".into(),
+            port: 8080,
+        });
+        mesh.timing.ready_after = Duration::from_secs(30);
+    })
+    .await;
+
+    let logged = cluster
+        .first_logged(&[0], |activity| match activity {
+            Activity::ResolveFailed { entry, .. } => Some(entry.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(
+        logged.map(|(_, entry)| entry).as_deref(),
+        Some("no-such-host.invalid:8080")
+    );
+    let deadline = Instant::now() + PATIENCE;
+    while cluster.nodes[0].get("/ready").await != StatusCode::OK {
+        assert!(Instant::now() < deadline, "not ready after the lookups failed");
+        sleep(Duration::from_millis(20)).await;
+    }
+}

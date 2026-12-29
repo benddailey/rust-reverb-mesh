@@ -4,7 +4,7 @@ use super::keys::{MeshKey, keys_from};
 use std::time::Duration;
 
 /// One `REVERB_SCALING` entry: a host (name or IP, kept as text) and a port.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PeerEntry {
     pub host: String,
     pub port: u16,
@@ -52,7 +52,7 @@ fn parse_entry(entry: &str, default_port: u16) -> Result<PeerEntry, String> {
 }
 
 /// Every interval and deadline the mesh uses.
-// Tasks 8 to 12 use the timings links don't.
+// Tasks 9 to 12 use the timings links and the resolver don't.
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct Timing {
