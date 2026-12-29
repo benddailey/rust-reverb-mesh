@@ -24,7 +24,7 @@ use super::{Front, Log, Shared, router};
 use crate::config::reverb::{App as Settings, Reverb};
 use crate::crypt::hmac;
 
-const SECRET: &str = "secret";
+pub(super) const SECRET: &str = "secret";
 
 /// The `auth_*` query of a signed API request, as the application's broadcaster sends it.
 pub(super) fn signed_query(
@@ -75,6 +75,7 @@ impl Server {
         };
         let shared = Arc::new(Shared {
             apps: vec![Arc::new(App::new(settings, Log::default()))],
+            mesh: None,
             shutdown: tokio::sync::watch::Sender::new(false),
             writers: Arc::new(Writers::new(1, 0)),
         });
@@ -135,14 +136,14 @@ impl Server {
     }
 }
 
-struct Browser {
-    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
-    id: String,
+pub(super) struct Browser {
+    pub(super) socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    pub(super) id: String,
 }
 
 impl Browser {
     /// The next message, with its `data` decoded when it's a JSON string, as `pusher-js` reads it.
-    async fn receive(&mut self) -> Value {
+    pub(super) async fn receive(&mut self) -> Value {
         let message = tokio::time::timeout(Duration::from_secs(5), self.socket.next())
             .await
             .expect("a message within five seconds")
@@ -158,17 +159,17 @@ impl Browser {
         message
     }
 
-    async fn receives_nothing(&mut self) {
+    pub(super) async fn receives_nothing(&mut self) {
         let next = tokio::time::timeout(Duration::from_millis(200), self.socket.next()).await;
 
         assert!(next.is_err(), "expected no message, got {next:?}");
     }
 
-    async fn send(&mut self, message: Value) {
+    pub(super) async fn send(&mut self, message: Value) {
         self.socket.send(WsMessage::text(message.to_string())).await.unwrap();
     }
 
-    fn auth(&self, channel: &str, channel_data: Option<&str>) -> String {
+    pub(super) fn auth(&self, channel: &str, channel_data: Option<&str>) -> String {
         let mut message = format!("{}:{channel}", self.id);
         if let Some(data) = channel_data {
             message = format!("{message}:{data}");
@@ -177,7 +178,7 @@ impl Browser {
         format!("key:{}", hmac::sign(SECRET.as_bytes(), [message]))
     }
 
-    async fn subscribe(&mut self, channel: &str, member: Option<Value>) -> Value {
+    pub(super) async fn subscribe(&mut self, channel: &str, member: Option<Value>) -> Value {
         let channel_data = member.map(|member| member.to_string());
         let auth = (!channel.starts_with("cache") && channel.contains('-'))
             .then(|| self.auth(channel, channel_data.as_deref()));
@@ -535,6 +536,7 @@ async fn serves_secure_websockets_with_the_configured_certificate() {
             &front(EnsureLocal),
             Some(tls),
             Log::default(),
+            None,
             std::future::pending(),
         )
         .await
@@ -575,13 +577,13 @@ async fn serves_secure_websockets_with_the_configured_certificate() {
 }
 
 /// What `reverb:start` puts in front of its routes for `middleware`, as the application builds it.
-fn front(middleware: impl Middleware) -> Front {
+pub(super) fn front(middleware: impl Middleware) -> Front {
     let group = MiddlewareGroup::new().with(middleware);
 
     Front::new(move |router| group.apply_to_router(router))
 }
 
-struct Refuse;
+pub(super) struct Refuse;
 
 impl Middleware for Refuse {
     async fn handle(&self, _request: http::Request, _next: Next) -> crate::Result<http::Response> {
@@ -671,6 +673,7 @@ async fn middleware_reads_the_clients_address() {
             &front(EnsureLocal),
             None,
             Log::default(),
+            None,
             std::future::pending(),
         )
         .await

@@ -84,7 +84,8 @@ impl Start {
             "Reverb running at `{scheme}://{local}{path}`. Press Ctrl+C to stop."
         ));
 
-        let server = serve(listener, &settings, &front, tls, log, async move {
+        // Task 13 reads the mesh's settings from `REVERB_SCALING`.
+        let server = serve(listener, &settings, &front, tls, log, None, async move {
             let _ = stop.wait_for(|stopped| *stopped).await;
         });
         let mut server = std::pin::pin!(server);

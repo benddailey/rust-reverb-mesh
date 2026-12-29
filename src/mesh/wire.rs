@@ -146,6 +146,8 @@ pub(crate) fn decode(text: &str) -> Result<Envelope, serde_json::Error> {
 /// Splits an app's presence members into snapshot envelopes of about `max_bytes` each. Always yields at least one
 /// envelope and marks the final one `last`. A chunk carries at least one member, so a single member larger than
 /// `max_bytes` still goes out whole; a channel too large for one chunk continues in the next under the same name.
+// Task 11 sends presence snapshots in chunks.
+#[allow(dead_code)]
 pub(crate) fn snapshot_chunks(app: &str, channels: Vec<ChannelMembers>, max_bytes: usize) -> Vec<Envelope> {
     let snapshot = |channels, last| Envelope::Snapshot {
         app: app.to_owned(),

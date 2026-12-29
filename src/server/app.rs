@@ -5,6 +5,15 @@
 //! while queueing its messages keeps each change atomic: a new presence member either appears in
 //! a subscriber's member list or reaches it as `member_added`, never both, and the subscribers of
 //! a channel receive its messages in the order the server handled them.
+//!
+//! Mesh addition: the lock order, across this crate. A thread holding one of these locks takes
+//! only locks later in the list, never an earlier one:
+//!
+//! 1. an application's presence gate (Task 11),
+//! 2. a channel shard,
+//! 3. a channel's lock,
+//! 4. the mesh's link table (`mesh::Peers`), which nothing holds while calling into an
+//!    application or its channels.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,6 +29,7 @@ use super::shards::Shards;
 use super::{Activity, Log};
 use crate::config::reverb::{App as Settings, ClientEvents};
 use crate::crypt::hmac;
+use crate::mesh::Peers;
 
 /// The longest channel name a connection may subscribe to.
 const MAX_CHANNEL_NAME: usize = 164;
@@ -32,7 +42,7 @@ fn lock(channel: &Mutex<Channel>) -> MutexGuard<'_, Channel> {
 }
 
 /// An application's connections and channels.
-pub(super) struct App {
+pub(crate) struct App {
     pub(super) settings: Settings,
     /// The channels with subscribers, by name. A channel's lock is only ever taken after its
     /// shard's, or with no shard locked.
@@ -42,6 +52,10 @@ pub(super) struct App {
     /// How many connections are subscribed to at least one channel.
     subscribed: AtomicUsize,
     pub(super) log: Log,
+    /// Mesh addition: the links to other servers, when scaling is on.
+    // Task 10 sends through them.
+    #[allow(dead_code)]
+    peers: Option<Peers>,
 }
 
 impl App {
@@ -52,6 +66,15 @@ impl App {
             connections: AtomicUsize::new(0),
             subscribed: AtomicUsize::new(0),
             log,
+            peers: None,
+        }
+    }
+
+    /// Mesh addition: the application, sending to other servers through `peers`.
+    pub(super) fn with_peers(self, peers: Peers) -> Self {
+        Self {
+            peers: Some(peers),
+            ..self
         }
     }
 

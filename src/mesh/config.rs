@@ -52,6 +52,8 @@ fn parse_entry(entry: &str, default_port: u16) -> Result<PeerEntry, String> {
 }
 
 /// Every interval and deadline the mesh uses.
+// Tasks 8 to 12 use the timings links don't.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct Timing {
     pub resolve_every: Duration,
@@ -112,6 +114,8 @@ pub(crate) struct MeshSettings {
     pub keys: Vec<MeshKey>,
     pub timing: Timing,
     pub queue_capacity: usize,
+    // Task 11 splits presence snapshots with it.
+    #[allow(dead_code)]
     pub chunk_bytes: usize,
 }
 
@@ -128,6 +132,8 @@ impl MeshSettings {
 }
 
 /// `Ok(None)` when scaling is unset or blank (a single server).
+// Task 13's `reverb:start` reads the settings with it.
+#[allow(dead_code)]
 pub(crate) fn from_env(
     scaling: Option<&str>,
     default_port: u16,

@@ -8,6 +8,9 @@
 mod api;
 mod app;
 mod channel;
+// Mesh addition: servers linked as a mesh, in one process.
+#[cfg(test)]
+mod cluster_tests;
 mod commands;
 mod connection;
 mod frame;
@@ -31,12 +34,13 @@ use axum::serve::ListenerExt as _;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
-use self::app::App;
+pub(crate) use self::app::App;
 use self::channel::SocketId;
 pub use self::commands::register;
 use self::connection::Writers;
 use self::frame::PusherError;
 use crate::config::reverb::Reverb;
+use crate::mesh::{Mesh, MeshOptions, NodeId, Peers};
 
 /// How long connections may take to close once the server stops.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -49,6 +53,8 @@ pub(crate) use laravel_reverb::reverb::{Front, front};
 /// State that every request and connection shares.
 struct Shared {
     apps: Vec<Arc<App>>,
+    /// Mesh addition: this server's links to its peers, when scaling is on.
+    mesh: Option<Arc<Mesh>>,
     /// Becomes `true` when the server stops, which closes every connection.
     shutdown: watch::Sender<bool>,
     /// The turns connections take to write while a broadcast reaches many of them.
@@ -75,28 +81,57 @@ impl Shared {
 
 /// Serves `settings`' applications on `listener`, over TLS when `tls` is set, until `stop`
 /// completes, then closes every connection.
+///
+/// Mesh addition: with `mesh`, the server also links with its peers.
 async fn serve(
     listener: TcpListener,
     settings: &Reverb,
     front: &Front,
     tls: Option<Arc<rustls::ServerConfig>>,
     log: Log,
+    mesh: Option<MeshOptions>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    // Mesh addition: the links exist before the applications, which send through them...
+    let peers = mesh.as_ref().map(|_| Peers::new(log.clone()));
+    let apps: Vec<Arc<App>> = settings
+        .apps
+        .iter()
+        .map(|app| {
+            let app = App::new(app.clone(), log.clone());
+            Arc::new(match &peers {
+                Some(peers) => app.with_peers(peers.clone()),
+                None => app,
+            })
+        })
+        .collect();
+    let mesh = mesh.zip(peers).map(|(options, peers)| {
+        Mesh::new(
+            options.settings,
+            options.node,
+            peers,
+            apps.clone(),
+            settings,
+            log.clone(),
+        )
+    });
     let shared = Arc::new(Shared {
-        apps: settings
-            .apps
-            .iter()
-            .map(|app| Arc::new(App::new(app.clone(), log.clone())))
-            .collect(),
+        apps,
+        mesh,
         shutdown: watch::Sender::new(false),
         writers: Arc::new(writers()),
     });
     let closing = Arc::clone(&shared);
     let router = router(Arc::clone(&shared), settings, front).into_make_service_with_connect_info::<SocketAddr>();
+    if let Some(mesh) = &shared.mesh {
+        mesh.start();
+    }
     let stopped = async move {
         stop.await;
         closing.shutdown.send_replace(true);
+        if let Some(mesh) = &closing.mesh {
+            mesh.stop();
+        }
     };
 
     match tls {
@@ -122,6 +157,8 @@ async fn serve(
 
 /// The server's routes, behind whatever the application puts in front of them.
 fn router(shared: Arc<Shared>, settings: &Reverb, front: &Front) -> Router {
+    // Mesh addition...
+    let mesh = shared.mesh.as_ref().map(Mesh::routes);
     let routes = Router::new()
         .route("/app/{key}", get(connection::upgrade))
         .route("/apps/{app}/events", post(api::events))
@@ -138,27 +175,31 @@ fn router(shared: Arc<Shared>, settings: &Reverb, front: &Front) -> Router {
         .layer(DefaultBodyLimit::max(settings.max_request_size))
         .with_state(shared);
 
-    let router = match settings.path.trim_matches('/') {
+    let prefixed = |routes: Router| match settings.path.trim_matches('/') {
         "" => routes,
         path => Router::new().nest(&format!("/{path}"), routes),
     };
 
-    front.wrap(router)
+    // Mesh addition: peers link under the same prefix, outside the application's middleware...
+    match mesh {
+        Some(mesh) => front.wrap(prefixed(routes)).merge(prefixed(mesh)),
+        None => front.wrap(prefixed(routes)),
+    }
 }
 
 /// Where the server reports what happens on its connections, when `--debug` asks for it.
 #[derive(Clone, Default)]
-struct Log(Option<mpsc::Sender<Activity>>);
+pub(crate) struct Log(Option<mpsc::Sender<Activity>>);
 
 impl Log {
-    fn new() -> (Self, mpsc::Receiver<Activity>) {
+    pub(crate) fn new() -> (Self, mpsc::Receiver<Activity>) {
         let (sender, receiver) = mpsc::channel(LOG_CAPACITY);
 
         (Self(Some(sender)), receiver)
     }
 
     /// Records the activity `describe` returns, which runs only when the log is on.
-    fn record(&self, describe: impl FnOnce() -> Activity) {
+    pub(crate) fn record(&self, describe: impl FnOnce() -> Activity) {
         if let Some(sender) = &self.0 {
             let _ = sender.try_send(describe());
         }
@@ -167,7 +208,7 @@ impl Log {
 
 /// Something that happened on the server.
 #[derive(Debug)]
-enum Activity {
+pub(crate) enum Activity {
     Opened {
         socket: SocketId,
     },
@@ -197,11 +238,40 @@ enum Activity {
         socket: SocketId,
         error: PusherError,
     },
+    // Mesh addition: the links between servers...
+    PeerConnected {
+        node: NodeId,
+        address: SocketAddr,
+    },
+    PeerLost {
+        node: NodeId,
+        reason: String,
+    },
+    HandshakeRefused {
+        address: SocketAddr,
+        reason: String,
+    },
+    PeerOverflow {
+        node: NodeId,
+    },
+    /// A message the server doesn't know, or naming an application it doesn't serve.
+    PeerIgnored {
+        node: NodeId,
+        what: String,
+    },
 }
 
 impl Activity {
+    /// Whether the activity is printed as a warning.
     fn is_failure(&self) -> bool {
-        matches!(self, Self::Failed { .. })
+        matches!(
+            self,
+            Self::Failed { .. }
+                // Mesh addition...
+                | Self::HandshakeRefused { .. }
+                | Self::PeerOverflow { .. }
+                | Self::PeerIgnored { .. }
+        )
     }
 }
 
@@ -244,6 +314,16 @@ impl std::fmt::Display for Activity {
                 error.code(),
                 error.message()
             ),
+            // Mesh addition...
+            Self::PeerConnected { node, address } => write!(f, "Peer `{node}` linked at `{address}`."),
+            Self::PeerLost { node, reason } => write!(f, "Peer `{node}` lost: {reason}."),
+            Self::HandshakeRefused { address, reason } => {
+                write!(f, "Peer handshake with `{address}` refused: {reason}.")
+            }
+            Self::PeerOverflow { node } => {
+                write!(f, "Peer `{node}` fell behind and its queue filled; closing the link.")
+            }
+            Self::PeerIgnored { node, what } => write!(f, "Ignored {what} from peer `{node}`."),
         }
     }
 }
