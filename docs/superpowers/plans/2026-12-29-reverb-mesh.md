@@ -48,7 +48,7 @@ Defaults (spec suggestions, adopted here; all live in `Timing` / `MeshSettings`)
 
 1. **Path prefix set (`REVERB_SERVER_PATH=/reverb`):** peers must dial `…/reverb/_mesh` and `/ready` must answer at `/reverb/ready`; a cluster with a prefix connects. Test added to Task 7.
 2. **TLS on (`REVERB_SERVER_TLS_*` with a certificate whose name isn't the IP):** peers dial `wss://` by IP without verifying names and connect. Test added to Task 7.
-3. **IPv6 entries (`[fd00::1]:8080`, bare `fd00::1`):** parse as host + port / host + default port, not as an error or a bogus port. Test added to Task 2.
+3. **IPv6 entries (`[fd00::1]:8080`, bare `fd00::1`):** parse as host + port / host + default port, not as an error or a bogus port. Test added to Task 3.
 4. **A server restarted at the same address gets a new node ID:** that must not log the "load balancer listed" warning; only two *live* node IDs behind one address do. Test added to Task 8.
 5. **User ID `1` on one server and `"1"` on another:** one member, counted once, removed once, as a single server's `user_key` already treats them. Test added to Task 11.
 
