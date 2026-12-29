@@ -3,7 +3,12 @@
 //! A link starts as a WebSocket on `{prefix}/_mesh`, dialed by either node. After the handshake, the lower node ID
 //! of the pair is the arbiter: it settles the link and sends `Settled` first if it has no settled link to the other
 //! node, and refuses the link as a duplicate otherwise. The higher node sends nothing on a link until it reads
-//! `Settled`, so nothing is ever sent on a link that then closes.
+//! `Settled`, so nothing is ever sent on a link that then closes. `Settled` carries the order in which the arbiter
+//! settled its links to the node, so a link the higher node reads `Settled` on late never replaces a later one.
+//!
+//! Presence: each side queues a snapshot of its presence members on a link as it settles, then sends deltas. A
+//! link's end starts the crash grace, and `Bye` the shorter bye grace; at the end of either, unless the node has
+//! settled a link again, its members are forgotten.
 
 pub(crate) mod config;
 mod dialer;
@@ -15,11 +20,11 @@ mod peers;
 pub(crate) mod socket;
 pub(crate) mod wire;
 
-#[cfg(test)]
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::ws::WebSocketUpgrade;
@@ -32,9 +37,11 @@ use tokio::task::AbortHandle;
 
 use self::config::{MeshSettings, PeerEntry};
 use self::handshake::{Identity, Refusal};
+#[cfg(test)]
+pub(crate) use self::peers::HeldLink;
 pub(crate) use self::peers::Peers;
 use self::socket::PeerSocket;
-use self::wire::{Envelope, Question};
+use self::wire::{Envelope, Member, Question};
 use crate::config::reverb::Reverb;
 use crate::server::{Activity, App, Log, Readiness};
 
@@ -83,6 +90,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// This server's part of the mesh: its identity, its dialers, and the links they and `/_mesh` make.
 pub(crate) struct Mesh {
+    /// This mesh, for the timers it starts.
+    me: Weak<Mesh>,
     identity: Identity,
     settings: MeshSettings,
     peers: Peers,
@@ -96,6 +105,9 @@ pub(crate) struct Mesh {
     /// What DNS and the handshakes say of the listed addresses.
     directory: Mutex<dialer::Directory>,
     dialers: Mutex<Vec<AbortHandle>>,
+    /// Held while applying what a peer says of its presence members, or forgetting them, so a grace that ends and a
+    /// link that settles again apply in order. See the lock order in `server::app`.
+    applying: Mutex<Snapshots>,
     /// How many handshakes found this server talking to itself, on either side.
     #[cfg(test)]
     myself_handshakes: Arc<std::sync::atomic::AtomicUsize>,
@@ -110,18 +122,6 @@ impl Mesh {
         reverb: &Reverb,
         log: Log,
     ) -> Arc<Self> {
-        #[cfg(test)]
-        #[cfg(test)]
-        let myself_handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        #[cfg(test)]
-        lock(&REGISTRY).insert(
-            node.clone(),
-            Registered {
-                peers: peers.clone(),
-                myself_handshakes: Arc::clone(&myself_handshakes),
-            },
-        );
-
         let identity = Identity {
             node,
             apps: keys::apps_fingerprint(reverb.apps.iter().map(|app| app.id.as_str())),
@@ -135,20 +135,35 @@ impl Mesh {
 
         let directory = Mutex::new(dialer::Directory::new(identity.node.clone()));
 
-        Arc::new(Mesh {
-            identity,
-            settings,
-            peers,
-            apps,
-            scheme: if reverb.tls.is_some() { "wss" } else { "ws" },
-            prefix,
-            tls: reverb.tls.as_ref().map(|_| dialer::tls_config()),
-            max_message_size: wire::max_message_size(reverb),
-            log,
-            directory,
-            dialers: Mutex::new(Vec::new()),
+        Arc::new_cyclic(|me| {
             #[cfg(test)]
-            myself_handshakes,
+            let myself_handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            #[cfg(test)]
+            lock(&REGISTRY).insert(
+                identity.node.clone(),
+                Registered {
+                    mesh: me.clone(),
+                    myself_handshakes: Arc::clone(&myself_handshakes),
+                },
+            );
+
+            Mesh {
+                me: me.clone(),
+                identity,
+                settings,
+                peers,
+                apps,
+                scheme: if reverb.tls.is_some() { "wss" } else { "ws" },
+                prefix,
+                tls: reverb.tls.as_ref().map(|_| dialer::tls_config()),
+                max_message_size: wire::max_message_size(reverb),
+                log,
+                directory,
+                dialers: Mutex::new(Vec::new()),
+                applying: Mutex::default(),
+                #[cfg(test)]
+                myself_handshakes,
+            }
         })
     }
 
@@ -220,8 +235,8 @@ impl Mesh {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Handles a message from the settled link to `from`.
-    fn receive(&self, from: &NodeId, envelope: Envelope) {
+    /// Handles a message from `from`'s settled link `link`.
+    fn receive(&self, from: &NodeId, link: u64, envelope: Envelope) {
         match envelope {
             Envelope::Unknown => self.ignore(from, "a message of an unknown type"),
             // A peer's message reaches this server's own connections, and is never sent on...
@@ -242,23 +257,63 @@ impl Mesh {
                     app.terminate_relayed(&user);
                 }
             }
-            Envelope::Ask { id, question } => self.answer(from, id, &question),
-            Envelope::Answer { id, reply, last } => self.peers.answered(from, id, reply, last),
-            // Task 11 keeps other nodes' presence members, and their grace periods.
-            Envelope::Joined { .. } | Envelope::Left { .. } | Envelope::Snapshot { .. } | Envelope::Bye => {}
+            Envelope::Ask { id, question } => self.answer(from, link, id, &question),
+            Envelope::Answer { id, reply, last } => self.peers.answered(from, link, id, reply, last),
+            Envelope::Joined { app, channel, member } => {
+                if let Some(app) = self.served(from, &app, "a member joining") {
+                    self.apply(from, link, |_| app.remote_joined(from, &channel, member));
+                }
+            }
+            Envelope::Left { app, channel, user_id } => {
+                if let Some(app) = self.served(from, &app, "a member leaving") {
+                    // A node that said `Bye` is shutting down: its members stay until the bye grace ends, so that
+                    // users who reconnect to another server never leave...
+                    self.apply(from, link, |_| {
+                        if !self.peers.said_bye(from, link) {
+                            app.remote_left(from, &channel, &user_id);
+                        }
+                    });
+                }
+            }
+            Envelope::Snapshot { app, channels, last } => {
+                if let Some(app) = self.served(from, &app, "a presence snapshot") {
+                    self.apply(from, link, |snapshots| {
+                        let key = (from.clone(), app.id().to_owned());
+                        let partial = snapshots.0.entry(key.clone()).or_default();
+                        // Parts from an earlier link are left behind...
+                        if partial.link != link {
+                            *partial = Partial {
+                                link,
+                                channels: HashMap::new(),
+                            };
+                        }
+                        for part in channels {
+                            partial.channels.entry(part.channel).or_default().extend(part.members);
+                        }
+                        if last && let Some(partial) = snapshots.0.remove(&key) {
+                            app.remote_snapshot(from, partial.channels);
+                        }
+                    });
+                }
+            }
+            Envelope::Bye => {
+                if self.peers.bye(from, link) {
+                    self.start_grace(from.clone(), link, self.settings.timing.bye_grace);
+                }
+            }
             // The handshake's and settling's messages have no place on a settled link.
             Envelope::Hello { .. }
             | Envelope::Challenge { .. }
             | Envelope::Prove { .. }
             | Envelope::Proven { .. }
-            | Envelope::Settled
+            | Envelope::Settled { .. }
             | Envelope::Refuse { .. } => self.ignore(from, "a handshake message on a settled link"),
         }
     }
 
-    /// Answers `from`'s question `id` with this server's own facts, on the link it came by, in parts of about
-    /// `chunk_bytes`. A question about an app this server doesn't serve goes unanswered.
-    fn answer(&self, from: &NodeId, id: u64, question: &Question) {
+    /// Answers `from`'s question `id` with this server's own facts, on the link `link` it came by, in parts of about
+    /// `chunk_bytes`. A question about an app this server doesn't serve, or whose link has ended, goes unanswered.
+    fn answer(&self, from: &NodeId, link: u64, id: u64, question: &Question) {
         let (Question::Connections { app: app_id } | Question::Facts { app: app_id, .. }) = question;
         let Some(app) = self.served(from, app_id, "a question") else {
             return;
@@ -266,7 +321,41 @@ impl Mesh {
 
         let reply = app.local_facts(question);
         for part in wire::answer_chunks(id, reply, self.settings.chunk_bytes) {
-            self.peers.send_to(from, &part);
+            self.peers.send_on(from, link, &part);
+        }
+    }
+
+    /// Runs `apply` on what `from` says of its presence members on the link `link`, unless another link has settled
+    /// since: then the newer link's snapshot holds, and what the older one says is stale.
+    fn apply(&self, from: &NodeId, link: u64, apply: impl FnOnce(&mut Snapshots)) {
+        let mut snapshots = lock(&self.applying);
+        if self.peers.is_current(from, link) {
+            apply(&mut snapshots);
+        }
+    }
+
+    /// Forgets `node`'s presence members after `grace`, which its link `link` ending or saying `Bye` started, unless a
+    /// link to the node settles first.
+    fn start_grace(&self, node: NodeId, link: u64, grace: Duration) {
+        let mesh = self.me.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(grace).await;
+            if let Some(mesh) = mesh.upgrade() {
+                mesh.expire(&node, link);
+            }
+        });
+    }
+
+    /// Ends the grace that the link `link` to `node` started, forgetting the node's members unless a link has settled
+    /// since. A link that settles later applies its snapshot after this.
+    fn expire(&self, node: &NodeId, link: u64) {
+        let mut snapshots = lock(&self.applying);
+        if !self.peers.expire(node, link) {
+            return;
+        }
+        snapshots.0.retain(|(from, _), _| from != node);
+        for app in &self.apps {
+            app.forget_node(node);
         }
     }
 
@@ -309,20 +398,39 @@ async fn upgrade(
         .on_upgrade(move |socket| mesh.accept(PeerSocket::from_axum(socket), from))
 }
 
-/// The test harness reads each server's [`Peers`] by its node ID.
+/// The presence snapshots coming in parts, by node and app.
+#[derive(Default)]
+struct Snapshots(HashMap<(NodeId, String), Partial>);
+
+/// A presence snapshot coming in parts: the link it comes on, and each channel's members so far.
+#[derive(Default)]
+struct Partial {
+    link: u64,
+    channels: HashMap<String, Vec<Member>>,
+}
+
+/// The test harness reads each server's mesh by its node ID.
 #[cfg(test)]
 static REGISTRY: std::sync::LazyLock<Mutex<HashMap<NodeId, Registered>>> = std::sync::LazyLock::new(Default::default);
 
 /// What the test harness reads of a server.
 #[cfg(test)]
 struct Registered {
-    peers: Peers,
+    mesh: Weak<Mesh>,
     myself_handshakes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// The mesh of the server `node`, while it runs.
+#[cfg(test)]
+pub(crate) fn mesh_of(node: &NodeId) -> Option<Arc<Mesh>> {
+    lock(&REGISTRY)
+        .get(node)
+        .and_then(|registered| registered.mesh.upgrade())
 }
 
 #[cfg(test)]
 pub(crate) fn peers_of(node: &NodeId) -> Option<Peers> {
-    lock(&REGISTRY).get(node).map(|registered| registered.peers.clone())
+    mesh_of(node).map(|mesh| mesh.peers.clone())
 }
 
 /// How many handshakes found the server `node` talking to itself, on either side.
@@ -336,4 +444,13 @@ pub(crate) fn myself_handshakes(node: &NodeId) -> usize {
 #[cfg(test)]
 pub(crate) fn forget(node: &NodeId) {
     lock(&REGISTRY).remove(node);
+}
+
+#[cfg(test)]
+impl Mesh {
+    /// Closes the link to `node` without stopping either server, and settles no new one with it until the returned
+    /// guard drops.
+    pub(crate) fn drop_link(&self, node: &NodeId) -> peers::HeldLink {
+        self.peers.hold(node)
+    }
 }

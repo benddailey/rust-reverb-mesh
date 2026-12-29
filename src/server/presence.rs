@@ -28,8 +28,6 @@ pub(super) fn user_id(data: &Map<String, Value>) -> Option<&Value> {
 }
 
 /// `member`'s user, as [`user_key`] compares it.
-// The mesh sends and receives other nodes' members in a later task.
-#[allow(dead_code)]
 pub(super) fn member_key(member: &Member) -> Option<String> {
     user_id(&member.data).map(user_key)
 }
@@ -42,6 +40,11 @@ pub(super) struct RemoteMembers(IndexMap<String, BTreeMap<NodeId, Member>>);
 impl RemoteMembers {
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Whether `node` has any member.
+    pub(super) fn has_node(&self, node: &NodeId) -> bool {
+        self.0.values().any(|nodes| nodes.contains_key(node))
     }
 
     /// Whether any other node has `user`.
@@ -70,8 +73,6 @@ impl RemoteMembers {
 
     /// Records that `node` has `member`, replacing what it had for the same user. Returns whether
     /// no other node had the user. A member without a user ID is ignored.
-    // The mesh sends and receives other nodes' members in a later task.
-    #[allow(dead_code)]
     pub(super) fn join(&mut self, node: &NodeId, member: Member) -> bool {
         let Some(user) = member_key(&member) else {
             return false;
@@ -85,8 +86,6 @@ impl RemoteMembers {
 
     /// Records that `node` no longer has `user`. Returns their membership there when no node has
     /// them anymore.
-    // The mesh sends and receives other nodes' members in a later task.
-    #[allow(dead_code)]
     pub(super) fn leave(&mut self, node: &NodeId, user: &str) -> Option<Member> {
         let nodes = self.0.get_mut(user)?;
         let member = nodes.remove(node)?;
@@ -100,8 +99,6 @@ impl RemoteMembers {
 
     /// Replaces everything `node` has with `members`. Returns the members of users no node had
     /// before, then the memberships of users no node has anymore.
-    // The mesh sends and receives other nodes' members in a later task.
-    #[allow(dead_code)]
     pub(super) fn replace(&mut self, node: &NodeId, members: Vec<Member>) -> (Vec<Member>, Vec<Member>) {
         let mut gone = IndexMap::new();
         self.0.retain(|user, nodes| {

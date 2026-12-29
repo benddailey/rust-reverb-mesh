@@ -150,8 +150,6 @@ pub(super) struct Left {
 }
 
 /// Mesh addition: how replacing a node's members changed a channel's members.
-// The mesh sends and receives other nodes' members in a later task.
-#[allow(dead_code)]
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Changes {
     /// The `channel_data` of each user new to the channel.
@@ -197,6 +195,9 @@ impl Channel {
 
     /// Adds `socket`'s subscription, replacing one it already has. Returns whether the
     /// subscriber joins a presence channel as a new member, which the other members are told.
+    ///
+    /// Mesh addition: as a [`Joined`], whose `here` says the subscriber joins as a new member on
+    /// this node (which the other nodes are told), and `cluster` that they're new to every node.
     pub(super) fn subscribe(&mut self, socket: SocketId, subscriber: Subscriber) -> Joined {
         self.unsubscribe(&socket);
         let joins = self.kind == Kind::Presence
@@ -223,6 +224,9 @@ impl Channel {
 
     /// Removes `socket`'s subscription. Returns the subscriber's user ID when it was a presence
     /// member's last connection, so the member has left.
+    ///
+    /// Mesh addition: as a [`Left`], when the member's last connection on this node left (which the
+    /// other nodes are told); its `cluster` says no other node has them, so they left the channel.
     pub(super) fn unsubscribe(&mut self, socket: &SocketId) -> Option<Left> {
         let subscriber = self.subscribers.swap_remove(socket)?;
         if self.kind != Kind::Presence {
@@ -247,10 +251,13 @@ impl Channel {
         })
     }
 
+    /// Mesh addition: whether `node` has any of the channel's members.
+    pub(super) fn has_remote(&self, node: &NodeId) -> bool {
+        self.remote.has_node(node)
+    }
+
     /// Mesh addition: records that `node` has the presence member `member`. Returns whether the
     /// user is new to the channel: not subscribed here, and on no other node.
-    // The mesh sends and receives other nodes' members in a later task.
-    #[allow(dead_code)]
     pub(super) fn remote_join(&mut self, node: &NodeId, member: Member) -> bool {
         if self.kind != Kind::Presence {
             return false;
@@ -262,8 +269,6 @@ impl Channel {
 
     /// Mesh addition: records that `node` no longer has the user `user_id`. Returns the user's ID
     /// when the user has left the channel: not subscribed here, and on no other node.
-    // The mesh sends and receives other nodes' members in a later task.
-    #[allow(dead_code)]
     pub(super) fn remote_leave(&mut self, node: &NodeId, user_id: &Value) -> Option<Value> {
         let user = user_key(user_id);
         let member = self.remote.leave(node, &user)?;
@@ -276,8 +281,6 @@ impl Channel {
 
     /// Mesh addition: replaces everything `node` has with `members`, which forgets the node when
     /// `members` is empty. Returns the users new to the channel and the users who left it.
-    // The mesh sends and receives other nodes' members in a later task.
-    #[allow(dead_code)]
     pub(super) fn remote_replace(&mut self, node: &NodeId, members: Vec<Member>) -> Changes {
         if self.kind != Kind::Presence {
             return Changes::default();
@@ -301,8 +304,6 @@ impl Channel {
 
     /// Mesh addition: each member subscribed here, by their first connection's subscription,
     /// which is what the other nodes are told.
-    // The mesh sends and receives other nodes' members in a later task.
-    #[allow(dead_code)]
     pub(super) fn local_members(&self) -> Vec<Member> {
         self.members()
             .map(|(_, member)| Member {

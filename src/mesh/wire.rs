@@ -91,7 +91,11 @@ pub(crate) enum Envelope {
     Proven {
         proof: String,
     },
-    Settled,
+    /// The arbiter settled the link, its `link`-th to this node or later: a link settled later has a higher one.
+    Settled {
+        #[serde(default)]
+        link: u64,
+    },
     Refuse {
         reason: String,
     },
@@ -150,8 +154,6 @@ pub(crate) fn decode(text: &str) -> Result<Envelope, serde_json::Error> {
 /// Splits an app's presence members into snapshot envelopes of about `max_bytes` each. Always yields at least one
 /// envelope and marks the final one `last`. A chunk carries at least one member, so a single member larger than
 /// `max_bytes` still goes out whole; a channel too large for one chunk continues in the next under the same name.
-// Task 11 sends presence snapshots in chunks.
-#[allow(dead_code)]
 pub(crate) fn snapshot_chunks(app: &str, channels: Vec<ChannelMembers>, max_bytes: usize) -> Vec<Envelope> {
     let snapshot = |channels, last| Envelope::Snapshot {
         app: app.to_owned(),
@@ -277,7 +279,10 @@ mod tests {
             Envelope::Unknown
         );
         assert_eq!(decode(r#"{"type":"bye","extra":true}"#).unwrap(), Envelope::Bye);
-        assert_eq!(decode(r#"{"type":"settled","extra":[1]}"#).unwrap(), Envelope::Settled);
+        assert_eq!(
+            decode(r#"{"type":"settled","extra":[1]}"#).unwrap(),
+            Envelope::Settled { link: 0 }
+        );
         let proven = decode(r#"{"type":"proven","proof":"p","extra":1}"#).unwrap();
         assert_eq!(proven, Envelope::Proven { proof: "p".into() });
     }
@@ -317,7 +322,7 @@ mod tests {
                 proof: "p".into(),
             },
             Envelope::Proven { proof: "p".into() },
-            Envelope::Settled,
+            Envelope::Settled { link: 3 },
             Envelope::Refuse { reason: "no".into() },
             Envelope::Deliver {
                 app: "a".into(),

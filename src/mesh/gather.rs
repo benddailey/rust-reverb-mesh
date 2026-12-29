@@ -112,15 +112,16 @@ impl Questions {
         }
     }
 
-    /// Takes a part of `node`'s answer to the question `id`; the answer counts once its `last` part comes, and an
-    /// answer whose last part never comes is left out entirely. A part for a question that's closed, or that `node`
-    /// wasn't asked or already answered, is dropped.
-    pub(super) fn answer(&self, node: &NodeId, id: u64, reply: Reply, last: bool) {
+    /// Takes a part of `node`'s answer to the question `id`, which came on the link `link`; the answer counts once its
+    /// `last` part comes, and an answer whose last part never comes is left out entirely. A part for a question that's
+    /// closed, that `node` wasn't asked or already answered, or that came on another link than the question went out
+    /// on, is dropped.
+    pub(super) fn answer(&self, node: &NodeId, link: u64, id: u64, reply: Reply, last: bool) {
         let mut questions = lock(&self.open);
         let Some(open) = questions.get_mut(&id) else {
             return;
         };
-        if !open.waiting.contains_key(node) {
+        if open.waiting.get(node) != Some(&link) {
             return;
         }
         let parts = open.partial.entry(node.clone()).or_default();
@@ -280,10 +281,18 @@ mod tests {
         let (id, mut answered) = questions.open(HashMap::from([(a.clone(), 1), (b.clone(), 2)]));
 
         // A stranger's answer, an answer to another question, and a second answer are dropped...
-        questions.answer(&NodeId::from("c".to_owned()), id, Reply::Connections { count: 9 }, true);
-        questions.answer(&a, id + 1, Reply::Connections { count: 9 }, true);
-        questions.answer(&a, id, Reply::Connections { count: 1 }, true);
-        questions.answer(&a, id, Reply::Connections { count: 9 }, true);
+        questions.answer(
+            &NodeId::from("c".to_owned()),
+            1,
+            id,
+            Reply::Connections { count: 9 },
+            true,
+        );
+        questions.answer(&a, 1, id + 1, Reply::Connections { count: 9 }, true);
+        // A part on another link than the question went out on is dropped...
+        questions.answer(&a, 7, id, Reply::Connections { count: 9 }, true);
+        questions.answer(&a, 1, id, Reply::Connections { count: 1 }, true);
+        questions.answer(&a, 1, id, Reply::Connections { count: 9 }, true);
         assert!(answered.try_recv().is_err());
 
         // A newer link's end doesn't touch a question asked on the older one...
@@ -295,7 +304,7 @@ mod tests {
         assert_eq!(questions.close(id), [Reply::Connections { count: 1 }]);
         assert_eq!(questions.open_count(), 0);
         // An answer after the question closed is dropped...
-        questions.answer(&b, id, Reply::Connections { count: 2 }, true);
+        questions.answer(&b, 2, id, Reply::Connections { count: 2 }, true);
         assert_eq!(questions.open_count(), 0);
     }
 
@@ -321,10 +330,10 @@ mod tests {
             channels: BTreeMap::from([(name.to_owned(), Facts::default())]),
         };
 
-        questions.answer(&a, id, part("a1"), false);
-        questions.answer(&a, id, part("a2"), true);
+        questions.answer(&a, 1, id, part("a1"), false);
+        questions.answer(&a, 1, id, part("a2"), true);
         // `b` sends a part and never ends its answer...
-        questions.answer(&b, id, part("b1"), false);
+        questions.answer(&b, 1, id, part("b1"), false);
         assert!(answered.try_recv().is_err());
 
         assert_eq!(questions.close(id), [part("a1"), part("a2")]);

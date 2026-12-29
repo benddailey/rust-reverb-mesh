@@ -20,7 +20,7 @@ use crate::mesh::config::{MeshSettings, PeerEntry, Timing};
 use crate::mesh::handshake::{Identity, dial};
 use crate::mesh::keys::{apps_fingerprint, keys_from};
 use crate::mesh::socket::{Outgoing, PeerSocket};
-use crate::mesh::wire::{Envelope, PROTOCOL, Question, Reply};
+use crate::mesh::wire::{ChannelMembers, Envelope, Member, PROTOCOL, Question, Reply};
 use crate::mesh::{MeshOptions, NodeId};
 
 /// How long the harness waits for a cluster to reach a state before failing the test.
@@ -195,6 +195,13 @@ impl Node {
     /// How many handshakes found this node talking to itself.
     fn myself_handshakes(&self) -> usize {
         crate::mesh::myself_handshakes(&self.node_id)
+    }
+
+    /// Closes this node's link to `other` without stopping either, and settles no new one until the guard drops.
+    fn drop_link(&self, other: &Node) -> crate::mesh::HeldLink {
+        crate::mesh::mesh_of(&self.node_id)
+            .expect("a running node")
+            .drop_link(&other.node_id)
     }
 
     /// How many peers this node has settled links with.
@@ -455,7 +462,7 @@ fn fake_peer() -> Identity {
     }
 }
 
-/// Opens `/_mesh` on `node` as `me` and handshakes, up to reading `Settled`.
+/// Opens `/_mesh` on `node` as `me` and handshakes, up to reading `Settled` and the server's presence snapshot.
 async fn link_by_hand(node: &Node, me: &Identity) -> PeerSocket {
     link_over(node, me, tokio::net::TcpStream::connect(node.address).await.unwrap()).await
 }
@@ -466,7 +473,17 @@ async fn link_over(node: &Node, me: &Identity, stream: tokio::net::TcpStream) ->
     let (socket, _) = tokio_tungstenite::client_async(url, stream).await.unwrap();
     let mut socket = PeerSocket::from_tungstenite(socket);
     dial(&mut socket, me, Timing::fast().handshake_timeout).await.unwrap();
-    assert_eq!(socket.recv_envelope().await.unwrap(), Some(Envelope::Settled));
+    assert!(matches!(
+        socket.recv_envelope().await.unwrap(),
+        Some(Envelope::Settled { .. })
+    ));
+    loop {
+        match socket.recv_envelope().await.unwrap() {
+            Some(Envelope::Snapshot { last: true, .. }) => break,
+            Some(Envelope::Snapshot { .. }) => {}
+            other => panic!("expected the presence snapshot, got {other:?}"),
+        }
+    }
 
     socket
 }
@@ -809,9 +826,13 @@ async fn the_api_answers_for_the_whole_cluster() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(orders, json!({ "occupied": true, "subscription_count": 3 }));
 
-    let (status, room) = node.api("GET", "/apps/app/channels/presence-room", None).await;
+    let (status, room) = node
+        .api("GET", "/apps/app/channels/presence-room?info=user_count", None)
+        .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(room["occupied"], true, "{room}");
+    // Node 2 told node 0 of its member before it answered node 0's questions above...
+    assert_eq!(room["user_count"], 1, "{room}");
 }
 
 #[tokio::test]
@@ -1268,4 +1289,279 @@ async fn a_stuck_peer_doesnt_slow_the_others() {
     assert_eq!(overflowed.map(|(_, node)| node), Some(me.node));
     pinging.abort();
     drop(stream);
+}
+
+// Presence: each server's members, known on every server.
+
+/// A crash grace long enough that a test which reconnects a link can tell the reconnect's snapshot from the grace.
+const LONG_GRACE: Duration = Duration::from_secs(3);
+
+/// A browser at `node` subscribed to `presence-room` as `member`, past its `subscription_succeeded`.
+async fn join(node: &Node, member: Value) -> Browser {
+    let mut browser = node.browser().await;
+    let succeeded = browser.subscribe("presence-room", Some(member)).await;
+    assert_eq!(succeeded["event"], "pusher_internal:subscription_succeeded");
+
+    browser
+}
+
+async fn leave(browser: &mut Browser) {
+    browser
+        .send(json!({ "event": "pusher:unsubscribe", "data": { "channel": "presence-room" } }))
+        .await;
+}
+
+/// The next member coming or going that `browser` is told of: `("added" | "removed", user ID)`.
+async fn member_change(browser: &mut Browser) -> (&'static str, Value) {
+    loop {
+        let message = browser.receive().await;
+        match message["event"].as_str() {
+            Some("pusher_internal:member_added") => return ("added", message["data"]["user_id"].clone()),
+            Some("pusher_internal:member_removed") => return ("removed", message["data"]["user_id"].clone()),
+            _ => {}
+        }
+    }
+}
+
+/// A user ID as the server compares them, so `1` and `"1"` read alike.
+fn user_key(id: &Value) -> String {
+    id.as_str().map_or_else(|| id.to_string(), str::to_owned)
+}
+
+/// The user IDs `node` lists for `presence-room`, sorted.
+async fn users(node: &Node) -> Vec<String> {
+    let (status, body) = node.api("GET", "/apps/app/channels/presence-room/users", None).await;
+    if status == StatusCode::NOT_FOUND {
+        return Vec::new();
+    }
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut users: Vec<String> = body["users"]
+        .as_array()
+        .expect("a user list")
+        .iter()
+        .map(|user| user_key(&user["id"]))
+        .collect();
+    users.sort();
+
+    users
+}
+
+/// Waits until `node` lists exactly `expected` for `presence-room`.
+async fn users_become(node: &Node, expected: &[&str]) {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let listed = users(node).await;
+        if listed == expected {
+            return;
+        }
+        assert!(Instant::now() < deadline, "listed {listed:?}, expected {expected:?}");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_user_on_two_servers_counts_once_and_leaves_when_gone_from_both() {
+    let cluster = Cluster::start(3, |_, _, _| {}).await;
+    cluster.settled().await;
+    let observer_node = &cluster.nodes[0];
+    let mut observer = join(observer_node, json!({ "user_id": 100 })).await;
+
+    let mut first = join(&cluster.nodes[1], json!({ "user_id": 7 })).await;
+    assert_eq!(member_change(&mut observer).await, ("added", json!(7)));
+    assert_eq!(users(observer_node).await, ["100", "7"]);
+
+    // A second tab, on another server...
+    let mut second = join(&cluster.nodes[2], json!({ "user_id": 7 })).await;
+    observer.receives_nothing().await;
+    assert_eq!(users(observer_node).await, ["100", "7"]);
+
+    leave(&mut first).await;
+    observer.receives_nothing().await;
+    assert_eq!(users(observer_node).await, ["100", "7"]);
+
+    leave(&mut second).await;
+    assert_eq!(member_change(&mut observer).await, ("removed", json!(7)));
+    observer.receives_nothing().await;
+    assert_eq!(users(observer_node).await, ["100"]);
+}
+
+#[tokio::test]
+async fn subscription_succeeded_lists_members_from_every_server() {
+    let cluster = Cluster::start(3, |_, _, _| {}).await;
+    cluster.settled().await;
+    let _one = join(&cluster.nodes[1], json!({ "user_id": 1 })).await;
+    let _two = join(&cluster.nodes[2], json!({ "user_id": 2 })).await;
+    users_become(&cluster.nodes[0], &["1", "2"]).await;
+
+    let mut newcomer = cluster.nodes[0].browser().await;
+    let succeeded = newcomer.subscribe("presence-room", Some(json!({ "user_id": 3 }))).await;
+
+    assert_eq!(succeeded["event"], "pusher_internal:subscription_succeeded");
+    let presence = &succeeded["data"]["presence"];
+    assert_eq!(presence["count"], 3, "{succeeded}");
+    let mut ids: Vec<String> = presence["ids"].as_array().unwrap().iter().map(user_key).collect();
+    ids.sort();
+    assert_eq!(ids, ["1", "2", "3"]);
+}
+
+#[tokio::test]
+async fn numeric_and_string_ids_name_one_user_across_servers() {
+    let cluster = Cluster::start(3, |_, _, _| {}).await;
+    cluster.settled().await;
+    let mut observer = join(&cluster.nodes[0], json!({ "user_id": 100 })).await;
+
+    let mut number = join(&cluster.nodes[1], json!({ "user_id": 1 })).await;
+    assert_eq!(member_change(&mut observer).await, ("added", json!(1)));
+    let mut text = join(&cluster.nodes[2], json!({ "user_id": "1" })).await;
+    observer.receives_nothing().await;
+    let (_, room) = cluster.nodes[0]
+        .api("GET", "/apps/app/channels/presence-room?info=user_count", None)
+        .await;
+    assert_eq!(room["user_count"], 2, "{room}");
+
+    leave(&mut number).await;
+    leave(&mut text).await;
+    let (event, user) = member_change(&mut observer).await;
+    assert_eq!((event, user_key(&user)), ("removed", "1".to_owned()));
+    observer.receives_nothing().await;
+    users_become(&cluster.nodes[0], &["100"]).await;
+}
+
+#[tokio::test]
+async fn a_killed_servers_members_leave_after_the_grace() {
+    let mut cluster = Cluster::start(2, |_, _, _| {}).await;
+    cluster.settled().await;
+    let timing = Timing::fast();
+    let mut observer = join(&cluster.nodes[0], json!({ "user_id": 100 })).await;
+    let _member = join(&cluster.nodes[1], json!({ "user_id": 9 })).await;
+    assert_eq!(member_change(&mut observer).await, ("added", json!(9)));
+
+    let killed = Instant::now();
+    cluster.nodes[1].kill();
+    let change = member_change(&mut observer).await;
+    let elapsed = killed.elapsed();
+
+    assert_eq!(change, ("removed", json!(9)));
+    assert!(
+        elapsed >= timing.crash_grace
+            && elapsed <= timing.liveness_timeout + timing.crash_grace + Duration::from_millis(500),
+        "removed {elapsed:?} after the kill"
+    );
+}
+
+#[tokio::test]
+async fn members_who_left_while_a_link_was_down_are_removed_by_the_snapshot() {
+    let mut cluster = Cluster::start(2, |_, _, mesh| mesh.timing.crash_grace = LONG_GRACE).await;
+    cluster.settled().await;
+    let mut observer = join(&cluster.nodes[0], json!({ "user_id": 100 })).await;
+    let mut member = join(&cluster.nodes[1], json!({ "user_id": 9 })).await;
+    assert_eq!(member_change(&mut observer).await, ("added", json!(9)));
+
+    let dropped = Instant::now();
+    let held = cluster.nodes[1].drop_link(&cluster.nodes[0]);
+    cluster
+        .until(|nodes| nodes[0].connected() == 0 && nodes[1].connected() == 0)
+        .await;
+    leave(&mut member).await;
+    let left = cluster.first_logged(&[1], |activity| {
+        matches!(activity, Activity::Unsubscribed { channel, .. } if channel == "presence-room").then_some(())
+    });
+    assert!(left.await.is_some(), "the member to leave");
+    // The leave reached no other server...
+    observer.receives_nothing().await;
+
+    drop(held);
+    cluster.settled().await;
+    assert_eq!(member_change(&mut observer).await, ("removed", json!(9)));
+    let elapsed = dropped.elapsed();
+    assert!(elapsed < LONG_GRACE, "removed {elapsed:?} after the drop, by the grace");
+    observer.receives_nothing().await;
+    users_become(&cluster.nodes[0], &["100"]).await;
+}
+
+#[tokio::test]
+async fn a_large_presence_channel_survives_a_reconnect() {
+    const MEMBERS: usize = 300;
+    let mut cluster = Cluster::start(2, |_, _, mesh| {
+        mesh.chunk_bytes = 1024;
+        mesh.timing.crash_grace = LONG_GRACE;
+    })
+    .await;
+    cluster.settled().await;
+    let mut observer = join(&cluster.nodes[0], json!({ "user_id": "observer" })).await;
+    let mut members = Vec::new();
+    for user in 0..MEMBERS {
+        members.push(
+            join(
+                &cluster.nodes[1],
+                json!({ "user_id": user, "user_info": { "name": "x".repeat(20) } }),
+            )
+            .await,
+        );
+    }
+    for _ in 0..MEMBERS {
+        assert_eq!(member_change(&mut observer).await.0, "added");
+    }
+
+    let held = cluster.nodes[1].drop_link(&cluster.nodes[0]);
+    let lost = cluster.first_logged(&[0], |activity| {
+        matches!(activity, Activity::PeerLost { .. }).then_some(())
+    });
+    assert!(lost.await.is_some(), "the link to drop");
+    drop(held);
+    let relinked = cluster.first_logged(&[0], |activity| {
+        matches!(activity, Activity::PeerConnected { .. }).then_some(())
+    });
+    assert!(relinked.await.is_some(), "the link to settle again");
+    cluster.settled().await;
+
+    // Long enough for the snapshot's chunks to arrive and apply...
+    let quiet = tokio::time::timeout(Duration::from_millis(1000), member_change(&mut observer)).await;
+    assert!(quiet.is_err(), "a member changed: {quiet:?}");
+    let (_, room) = cluster.nodes[0]
+        .api("GET", "/apps/app/channels/presence-room?info=user_count", None)
+        .await;
+    assert_eq!(room["user_count"], MEMBERS + 1, "{room}");
+    drop(members);
+}
+
+#[tokio::test]
+async fn a_server_that_says_bye_keeps_its_members_until_the_bye_grace() {
+    let cluster = Cluster::start(1, |_, _, _| {}).await;
+    let timing = Timing::fast();
+    let mut observer = join(&cluster.nodes[0], json!({ "user_id": 100 })).await;
+    let mut socket = link_by_hand(&cluster.nodes[0], &fake_peer()).await;
+    let Value::Object(data) = json!({ "user_id": 9 }) else {
+        unreachable!()
+    };
+    let snapshot = Envelope::Snapshot {
+        app: "app".into(),
+        channels: vec![ChannelMembers {
+            channel: "presence-room".into(),
+            members: vec![Member { data, at: 1 }],
+        }],
+        last: true,
+    };
+    socket.send(&snapshot).await.unwrap();
+    assert_eq!(member_change(&mut observer).await, ("added", json!(9)));
+
+    // A server shutting down says `Bye`, then its members leave as it closes their connections...
+    socket.send(&Envelope::Bye).await.unwrap();
+    let said = Instant::now();
+    let left = Envelope::Left {
+        app: "app".into(),
+        channel: "presence-room".into(),
+        user_id: json!(9),
+    };
+    socket.send(&left).await.unwrap();
+    // The fake peer sends no pings, so its link also ends, before the bye grace does...
+    let change = member_change(&mut observer).await;
+    let elapsed = said.elapsed();
+
+    assert_eq!(change, ("removed", json!(9)));
+    assert!(
+        elapsed >= timing.bye_grace && elapsed <= timing.bye_grace + Duration::from_millis(500),
+        "removed {elapsed:?} after the bye"
+    );
+    observer.receives_nothing().await;
 }

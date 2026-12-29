@@ -8,7 +8,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::peers::{Closer, Unsettled};
+use super::peers::{Closer, Settled, Side, Unsettled};
 use super::socket::{Incoming, Outgoing, PeerSink, PeerSocket, PeerStream};
 use super::wire::{self, Envelope};
 use super::{Activity, Mesh, NodeId};
@@ -22,22 +22,25 @@ impl Mesh {
         let (mut sink, mut stream) = socket.split();
         let capacity = self.settings.queue_capacity;
         let arbiter = *self.node() < peer;
-        let settled = if arbiter {
-            self.peers.settle(&peer, true, capacity)
+        let side = if arbiter {
+            Side::Arbiter
         } else {
             match timeout(self.settings.timing.handshake_timeout, reads_settled(&mut stream)).await {
-                Ok(true) => self.peers.settle(&peer, false, capacity),
+                Ok(Some(order)) => Side::Other { order },
                 // A close before `Settled` is the arbiter's choice of another link.
                 _ => return false,
             }
         };
+        let settled = self.settle(&peer, side, capacity);
         let link = match settled {
             Ok(settled) => settled,
             Err(unsettled) => {
                 if arbiter {
                     let reason = match unsettled {
-                        Unsettled::Duplicate => "duplicate",
+                        Unsettled::Duplicate | Unsettled::Stale => "duplicate",
                         Unsettled::Stopped => "shutting down",
+                        #[cfg(test)]
+                        Unsettled::Held => "held by a test",
                     };
                     let refuse = wire::encode(&Envelope::Refuse { reason: reason.into() });
                     let _ = timeout(CLOSE_WITHIN, async {
@@ -60,8 +63,11 @@ impl Mesh {
             link.closer.clone(),
             self.settings.timing.ping_every,
         ));
-        let reason = self.read(&peer, stream, &link.closer).await;
-        self.peers.remove(&peer, link.id);
+        let reason = self.read(&peer, link.id, stream, &link.closer).await;
+        // Only the end of the node's own link starts its grace, not that of a link a newer one replaced...
+        if self.peers.remove(&peer, link.id) {
+            self.start_grace(peer.clone(), link.id, self.settings.timing.crash_grace);
+        }
         self.log.record(|| Activity::PeerLost {
             node: peer.clone(),
             reason,
@@ -71,8 +77,25 @@ impl Mesh {
         true
     }
 
-    /// Reads the link until it closes, for whatever reason, and returns the reason.
-    async fn read(&self, peer: &NodeId, mut stream: PeerStream, closer: &Closer) -> String {
+    /// Settles the link to `peer` as `side`, with this server's presence snapshot queued first. Each app's presence
+    /// gate is held for write from before the snapshot is taken until the link is in the table, so each presence
+    /// delta is either in the snapshot or sent on the link after it.
+    fn settle(&self, peer: &NodeId, side: Side, capacity: usize) -> Result<Settled, Unsettled> {
+        let gates: Vec<_> = self.apps.iter().map(|app| app.hold_presence()).collect();
+        let snapshot = self
+            .apps
+            .iter()
+            .flat_map(|app| wire::snapshot_chunks(app.id(), app.presence_snapshot(), self.settings.chunk_bytes))
+            .map(|chunk| wire::encode(&chunk))
+            .collect();
+        let settled = self.peers.settle(peer, side, capacity, snapshot);
+        drop(gates);
+
+        settled
+    }
+
+    /// Reads the link `link` until it closes, for whatever reason, and returns the reason.
+    async fn read(&self, peer: &NodeId, link: u64, mut stream: PeerStream, closer: &Closer) -> String {
         let liveness = self.settings.timing.liveness_timeout;
         let closed = closer.closed();
         tokio::pin!(closed);
@@ -87,7 +110,7 @@ impl Mesh {
                     Ok(Some(Err(error))) => closer.close(error.to_string()),
                     Ok(Some(Ok(Incoming::Ping | Incoming::Pong))) => {}
                     Ok(Some(Ok(Incoming::Text(text)))) => match wire::decode(&text) {
-                        Ok(envelope) => self.receive(peer, envelope),
+                        Ok(envelope) => self.receive(peer, link, envelope),
                         // A newer kind of a known message: ignored, as unknown types are...
                         Err(_) => self.ignore(peer, "an undecodable message"),
                     },
@@ -97,13 +120,16 @@ impl Mesh {
     }
 }
 
-/// Whether the link's first message is `Settled`, skipping pings.
-async fn reads_settled(stream: &mut PeerStream) -> bool {
+/// The order `Settled` gives, if it is the link's first message, skipping pings.
+async fn reads_settled(stream: &mut PeerStream) -> Option<u64> {
     loop {
         match stream.next().await {
             Some(Ok(Incoming::Ping | Incoming::Pong)) => {}
-            Some(Ok(Incoming::Text(text))) => return matches!(wire::decode(&text), Ok(Envelope::Settled)),
-            _ => return false,
+            Some(Ok(Incoming::Text(text))) => match wire::decode(&text) {
+                Ok(Envelope::Settled { link }) => return Some(link),
+                _ => return None,
+            },
+            _ => return None,
         }
     }
 }

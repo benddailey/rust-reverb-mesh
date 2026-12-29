@@ -9,7 +9,11 @@
 //! Mesh addition: the lock order, across this crate. A thread holding one of these locks takes
 //! only locks later in the list, never an earlier one:
 //!
-//! 1. an application's presence gate (Task 11),
+//! 1. an application's presence gate (`App::presence`), which presence subscriptions take to read
+//!    while they change a presence channel and send the delta, and a link settling takes to write
+//!    while it takes the snapshot it queues on the link, so each delta is in the snapshot or after it,
+//!    or the mesh's presence lock (`mesh::Mesh::applying`), held while applying another node's
+//!    members; nothing holds both,
 //! 2. a channel shard,
 //! 3. a channel's lock,
 //! 4. the mesh's address directory (`mesh::dialer::Directory`), which the dialers hold while asking
@@ -22,7 +26,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::Duration;
 
 use serde_json::{Map, Value};
@@ -36,9 +40,9 @@ use super::shards::Shards;
 use super::{Activity, Log};
 use crate::config::reverb::{App as Settings, ClientEvents};
 use crate::crypt::hmac;
-use crate::mesh::Peers;
 use crate::mesh::gather;
-use crate::mesh::wire::{Envelope, Facts, Question, Reply};
+use crate::mesh::wire::{ChannelMembers, Envelope, Facts, Member, Question, Reply};
+use crate::mesh::{NodeId, Peers};
 
 /// The longest channel name a connection may subscribe to.
 const MAX_CHANNEL_NAME: usize = 164;
@@ -65,6 +69,9 @@ pub(crate) struct App {
     peers: Option<Peers>,
     /// Mesh addition: how long the HTTP API waits for other servers' answers.
     ask_timeout: Duration,
+    /// Mesh addition: the presence gate. Presence subscriptions hold it to read while they change a presence channel
+    /// and tell the other servers; a link settling holds it to write while it takes the presence snapshot.
+    presence: RwLock<()>,
 }
 
 impl App {
@@ -77,6 +84,7 @@ impl App {
             log,
             peers: None,
             ask_timeout: Duration::ZERO,
+            presence: RwLock::new(()),
         }
     }
 
@@ -165,18 +173,32 @@ impl App {
     /// Removes `socket` from `channel`, telling the channel's other members when a presence
     /// member's last connection leaves, and forgets the channel once it's empty.
     fn leave(&self, socket: &SocketId, name: &str, channel: &SharedChannel) {
+        // Mesh addition: other servers are told of the member leaving in step with a snapshot...
+        let _gate = self.presence_gate(name);
         let mut locked = lock(channel);
-        // Mesh addition: unless another node has the member, and keep the channel while one has any...
-        if let Some(left) = locked.unsubscribe(socket)
-            && left.cluster
-        {
-            locked.broadcast(&frame::member_removed(name, &left.user_id), None);
+        if let Some(left) = locked.unsubscribe(socket) {
+            // Mesh addition: the member left this server...
+            self.announce(|app| Envelope::Left {
+                app,
+                channel: name.to_owned(),
+                user_id: left.user_id.clone(),
+            });
+            // Mesh addition: unless another node has the member, and keep the channel while one has any...
+            if left.cluster {
+                locked.broadcast(&frame::member_removed(name, &left.user_id), None);
+            }
         }
         if !locked.is_vacant() {
             return;
         }
         drop(locked);
 
+        self.forget_if_vacant(name, channel);
+    }
+
+    /// Forgets `channel`, named `name`, once it's empty. Mesh addition: split out of `leave`, which
+    /// other nodes' members leaving share.
+    fn forget_if_vacant(&self, name: &str, channel: &SharedChannel) {
         // Lock the shard first, as everything else does, then check the channel is still empty...
         // and wasn't already forgotten and replaced...
         let mut shard = self.channels.lock(name);
@@ -318,6 +340,113 @@ impl App {
                 at,
             });
         }
+    }
+
+    /// Sends what `envelope(app ID)` makes to every other server.
+    fn announce(&self, envelope: impl FnOnce(String) -> Envelope) {
+        if let Some(peers) = &self.peers {
+            peers.send_all(&envelope(self.settings.id.clone()));
+        }
+    }
+
+    /// The presence gate, held to read, while a connection changes the channel `name`: only a presence channel's, and
+    /// only when there are other servers to tell.
+    fn presence_gate(&self, name: &str) -> Option<RwLockReadGuard<'_, ()>> {
+        (self.peers.is_some() && Channel::kind_of(name) == Kind::Presence)
+            .then(|| self.presence.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The presence gate, held to write: no presence member joins or leaves here until it's released.
+    pub(crate) fn hold_presence(&self) -> RwLockWriteGuard<'_, ()> {
+        self.presence.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The presence members subscribed here, by channel, as a snapshot tells the other servers. The caller holds the
+    /// presence gate to write, so no delta goes out while it's taken.
+    pub(crate) fn presence_snapshot(&self) -> Vec<ChannelMembers> {
+        let mut snapshot = Vec::new();
+        self.channels.for_each(|name, channel| {
+            let channel = lock(channel);
+            if channel.kind == Kind::Presence {
+                let members = channel.local_members();
+                if !members.is_empty() {
+                    snapshot.push(ChannelMembers {
+                        channel: name.clone(),
+                        members,
+                    });
+                }
+            }
+        });
+
+        snapshot
+    }
+
+    /// Runs `f` on the presence channel `name`, which it creates if it doesn't exist, then forgets the channel if `f`
+    /// leaves it vacant. Other channels are left alone.
+    fn change_remote(&self, name: &str, f: impl FnOnce(&mut Channel)) {
+        if Channel::kind_of(name) != Kind::Presence {
+            return;
+        }
+        let mut vacant = false;
+        let channel = self.enter(name, |channel| {
+            f(channel);
+            vacant = channel.is_vacant();
+        });
+        if vacant {
+            self.forget_if_vacant(name, &channel);
+        }
+    }
+
+    /// Records that `node` has `member` on the presence channel `channel`, telling this server's subscribers when the
+    /// user is new to the channel.
+    pub(crate) fn remote_joined(&self, node: &NodeId, channel: &str, member: Member) {
+        self.change_remote(channel, |locked| {
+            let data = member.data.clone();
+            if locked.remote_join(node, member) {
+                locked.broadcast(&frame::member_added(channel, &data), None);
+            }
+        });
+    }
+
+    /// Records that `node` no longer has the user `user_id` on `channel`, telling this server's subscribers when no
+    /// server has the user any more.
+    pub(crate) fn remote_left(&self, node: &NodeId, channel: &str, user_id: &Value) {
+        self.change_remote(channel, |locked| {
+            if let Some(user_id) = locked.remote_leave(node, user_id) {
+                locked.broadcast(&frame::member_removed(channel, &user_id), None);
+            }
+        });
+    }
+
+    /// Replaces everything `node` has on every channel with `channels`' members: a channel left out loses the node's
+    /// members. Tells this server's subscribers of the users who joined or left the channel.
+    pub(crate) fn remote_snapshot(&self, node: &NodeId, mut channels: HashMap<String, Vec<Member>>) {
+        let mut held = Vec::new();
+        self.channels.for_each(|name, channel| {
+            if !channels.contains_key(name) && lock(channel).has_remote(node) {
+                held.push(name.clone());
+            }
+        });
+        for name in held {
+            channels.insert(name, Vec::new());
+        }
+
+        for (name, members) in channels {
+            self.change_remote(&name, |locked| {
+                let changes = locked.remote_replace(node, members);
+                for data in &changes.added {
+                    locked.broadcast(&frame::member_added(&name, data), None);
+                }
+                for user_id in &changes.removed {
+                    locked.broadcast(&frame::member_removed(&name, user_id), None);
+                }
+            });
+        }
+    }
+
+    /// Forgets every member `node` has, as a snapshot of none would.
+    pub(crate) fn forget_node(&self, node: &NodeId) {
+        self.remote_snapshot(node, HashMap::new());
     }
 
     /// Delivers a peer's `frame` to this server's subscribers of `channel`, except the connection `except`, and caches
@@ -636,10 +765,27 @@ impl Session {
         let member = (kind == Kind::Presence).then(|| frame::member_added(&name, &data));
         let subscriber = Subscriber::new(self.outbox.clone(), data);
         let user_id = subscriber.user_id().cloned();
+        // Mesh addition: what the other servers are told of a member joining here...
+        let joined_here = (kind == Kind::Presence && user_id.is_some() && self.app.peers.is_some()).then(|| Member {
+            data: subscriber.data.clone(),
+            at: subscriber.joined,
+        });
+        let gate = self.app.presence_gate(&name);
         let mut asks = false;
         let channel = self.app.enter(&name, |channel| {
+            let joined = channel.subscribe(self.id.clone(), subscriber);
+            // Mesh addition: a user's first connection here joins them here...
+            if joined.here
+                && let Some(member) = joined_here
+            {
+                self.app.announce(|app| Envelope::Joined {
+                    app,
+                    channel: name.clone(),
+                    member,
+                });
+            }
             // Mesh addition: unless another node has the member...
-            let joins = channel.subscribe(self.id.clone(), subscriber).cluster;
+            let joins = joined.cluster;
             self.outbox
                 .send(frame::subscription_succeeded(&name, &channel.subscription_data()));
             // Mesh addition: a cache channel with no event here waits for the other servers' last event...
@@ -655,6 +801,7 @@ impl Session {
                 channel.broadcast(member, Some(self.id.as_str()));
             }
         });
+        drop(gate);
         // Mesh addition: asked with no lock held...
         if asks {
             self.app.ask_cache(name.clone(), Arc::downgrade(&channel));
@@ -878,6 +1025,36 @@ mod tests {
             app.channel_info("presence-x", &Info::parse("occupied,user_count")),
             serde_json::json!({ "occupied": false, "user_count": 1 })
         );
+    }
+
+    #[test]
+    fn a_channel_with_only_another_nodes_members_is_forgotten_once_they_leave() {
+        let app = Arc::new(App::new(Settings::new("app", "key", "secret"), Log::default()));
+        let node = crate::mesh::NodeId::from("node-1".to_owned());
+        let member = |user: u64| {
+            let serde_json::Value::Object(data) = serde_json::json!({ "user_id": user }) else {
+                unreachable!()
+            };
+            Member { data, at: 1 }
+        };
+
+        app.remote_joined(&node, "presence-x", member(9));
+        assert_eq!(app.users("presence-x"), Ok(vec![serde_json::json!(9)]));
+        app.remote_left(&node, "presence-x", &serde_json::json!(9));
+        assert!(app.peek("presence-x", |_| ()).is_none());
+
+        app.remote_joined(&node, "presence-x", member(9));
+        app.remote_snapshot(&node, HashMap::from([("presence-y".to_owned(), vec![member(8)])]));
+        assert!(
+            app.peek("presence-x", |_| ()).is_none(),
+            "a channel the snapshot leaves out loses the node"
+        );
+        app.forget_node(&node);
+        assert!(app.peek("presence-y", |_| ()).is_none());
+
+        // Only presence channels hold other nodes' members...
+        app.remote_joined(&node, "orders", member(9));
+        assert!(app.peek("orders", |_| ()).is_none());
     }
 
     #[test]

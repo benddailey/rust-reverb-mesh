@@ -51,8 +51,13 @@ impl Closer {
 struct Link {
     /// Tells this link from a later one to the same node.
     id: u64,
+    /// The order in which the arbiter settled its links to this node: its own ID for the link, which it sends in
+    /// `Settled`. A later link has a higher one.
+    order: u64,
     queue: mpsc::Sender<Arc<str>>,
     closer: Closer,
+    /// The node said `Bye` on this link: its members go after the bye grace, and its `Left` deltas are ignored.
+    bye: bool,
 }
 
 impl Link {
@@ -61,16 +66,27 @@ impl Link {
     }
 }
 
-/// What this node knows of another node. Task 11 adds the grace period after a link is lost.
+/// What this node knows of another node.
 enum NodeState {
     Linked(Link),
+    /// The settled link `link` ended without a new one: the node's presence members go once its grace ends, unless a
+    /// link settles first.
+    Lost {
+        link: u64,
+    },
 }
 
 impl NodeState {
     /// The node's settled link, unless it is closing.
     fn open_link(&self) -> Option<&Link> {
+        self.link().filter(|link| link.is_open())
+    }
+
+    /// The node's settled link, open or closing.
+    fn link(&self) -> Option<&Link> {
         match self {
-            NodeState::Linked(link) => link.is_open().then_some(link),
+            NodeState::Linked(link) => Some(link),
+            NodeState::Lost { .. } => None,
         }
     }
 }
@@ -89,6 +105,9 @@ struct PeersInner {
     /// The questions this node waits on its peers to answer.
     questions: Questions,
     log: Log,
+    /// The nodes a test keeps this node from settling links with.
+    #[cfg(test)]
+    held: Mutex<std::collections::HashSet<NodeId>>,
 }
 
 /// A link just settled: what its tasks need.
@@ -98,10 +117,24 @@ pub(super) struct Settled {
     pub(super) queue: mpsc::Receiver<Arc<str>>,
 }
 
+/// Which side of a link settles it.
+#[derive(Clone, Copy)]
+pub(super) enum Side {
+    /// The lower node ID, which settles a link when it has no other to the node.
+    Arbiter,
+    /// The higher node, which settles the links the arbiter settled, with the order the arbiter gave in `Settled`.
+    Other { order: u64 },
+}
+
 /// Why a link didn't settle.
 pub(super) enum Unsettled {
     Duplicate,
+    /// The arbiter settled a later link to this node already; this one is gone on its side.
+    Stale,
     Stopped,
+    /// A test keeps this node from linking with the other.
+    #[cfg(test)]
+    Held,
 }
 
 impl Peers {
@@ -112,6 +145,8 @@ impl Peers {
             next_link: AtomicU64::new(0),
             questions: Questions::default(),
             log,
+            #[cfg(test)]
+            held: Mutex::default(),
         }))
     }
 
@@ -129,11 +164,14 @@ impl Peers {
         }
     }
 
-    /// Queues `envelope` on the settled link to `node`, if there is one, as [`Peers::send_all`] does.
-    pub(super) fn send_to(&self, node: &NodeId, envelope: &Envelope) {
+    /// Queues `envelope` on the link `link` to `node`, while it is the node's open settled link, as
+    /// [`Peers::send_all`] does.
+    pub(super) fn send_on(&self, node: &NodeId, link: u64, envelope: &Envelope) {
         let text = wire::encode(envelope);
-        if let Some(link) = self.nodes().get(node).and_then(NodeState::open_link) {
-            self.offer(node, link, &text);
+        if let Some(open) = self.nodes().get(node).and_then(NodeState::open_link)
+            && open.id == link
+        {
+            self.offer(node, open, &text);
         }
     }
 
@@ -186,10 +224,10 @@ impl Peers {
         asking.close()
     }
 
-    /// Takes a part of `node`'s answer to the question `id`, the final one when `last`; one nobody waits for is
-    /// dropped.
-    pub(super) fn answered(&self, node: &NodeId, id: u64, reply: Reply, last: bool) {
-        self.0.questions.answer(node, id, reply, last);
+    /// Takes a part of `node`'s answer to the question `id`, which came on the link `link`, the final one when `last`;
+    /// one nobody waits for on that link is dropped.
+    pub(super) fn answered(&self, node: &NodeId, link: u64, id: u64, reply: Reply, last: bool) {
+        self.0.questions.answer(node, link, id, reply, last);
     }
 
     /// How many nodes this node has a settled link with.
@@ -205,32 +243,58 @@ impl Peers {
         self.nodes().get(node).and_then(NodeState::open_link).is_some()
     }
 
-    /// Settles a new link to `node`. As the arbiter, only when there's no settled link to it, and with `Settled`
-    /// queued first; otherwise the arbiter has settled this link, so it replaces any older one.
-    pub(super) fn settle(&self, node: &NodeId, arbiter: bool, capacity: usize) -> Result<Settled, Unsettled> {
+    /// Settles a new link to `node`, then queues `snapshot` on it. As the arbiter, only when there's no settled link
+    /// to it, and with `Settled` queued first; otherwise the arbiter has settled this link, so it replaces any link the
+    /// arbiter settled before it, and is refused when the arbiter has settled a later one. A grace the node was in
+    /// ends: the link's snapshot replaces its members.
+    pub(super) fn settle(
+        &self,
+        node: &NodeId,
+        side: Side,
+        capacity: usize,
+        snapshot: Vec<Arc<str>>,
+    ) -> Result<Settled, Unsettled> {
         let mut nodes = self.nodes();
         if self.0.stopped.load(Ordering::Relaxed) {
             return Err(Unsettled::Stopped);
         }
-        let existing = nodes.get(node).and_then(NodeState::open_link);
-        if arbiter && existing.is_some() {
-            return Err(Unsettled::Duplicate);
+        #[cfg(test)]
+        if lock(&self.0.held).contains(node) {
+            return Err(Unsettled::Held);
         }
+        let existing = nodes.get(node).and_then(NodeState::link);
+        let id = self.0.next_link.fetch_add(1, Ordering::Relaxed);
+        let order = match side {
+            Side::Arbiter if existing.is_some_and(Link::is_open) => return Err(Unsettled::Duplicate),
+            Side::Arbiter => id,
+            // Links can settle here in another order than the arbiter settled them...
+            Side::Other { order } if existing.is_some_and(|existing| existing.order > order) => {
+                return Err(Unsettled::Stale);
+            }
+            Side::Other { order } => order,
+        };
         if let Some(existing) = existing {
             existing.closer.close("replaced by a newer link");
         }
 
         let (queue, receiver) = mpsc::channel(capacity);
-        if arbiter {
-            let _ = queue.try_send(wire::encode(&Envelope::Settled));
-        }
         let link = Link {
-            id: self.0.next_link.fetch_add(1, Ordering::Relaxed),
+            id,
+            order,
             queue,
             closer: Closer::new(),
+            bye: false,
         };
+        if matches!(side, Side::Arbiter) {
+            self.offer(node, &link, &wire::encode(&Envelope::Settled { link: id }));
+        }
+        for chunk in &snapshot {
+            if !self.offer(node, &link, chunk) {
+                break;
+            }
+        }
         let settled = Settled {
-            id: link.id,
+            id,
             closer: link.closer.clone(),
             queue: receiver,
         };
@@ -240,16 +304,69 @@ impl Peers {
     }
 
     /// Forgets the link `id` to `node`, unless a newer link has replaced it, and stops waiting on the questions it
-    /// carried. The link must be closed.
-    pub(super) fn remove(&self, node: &NodeId, id: u64) {
+    /// carried. The link must be closed. Returns whether the node's crash grace starts: the link was the node's, and
+    /// the node hadn't said `Bye` on it.
+    pub(super) fn remove(&self, node: &NodeId, id: u64) -> bool {
         let mut nodes = self.nodes();
-        if let Some(NodeState::Linked(link)) = nodes.get(node)
-            && link.id == id
-        {
-            nodes.remove(node);
-        }
+        let crashed = match nodes.get(node) {
+            Some(NodeState::Linked(link)) if link.id == id => {
+                let crashed = !link.bye;
+                nodes.insert(node.clone(), NodeState::Lost { link: id });
+                crashed
+            }
+            _ => false,
+        };
         drop(nodes);
         self.0.questions.link_ended(node, id);
+
+        crashed
+    }
+
+    /// Notes that `node` said `Bye` on the link `id`. Returns whether its bye grace starts: the link is the node's,
+    /// and the node hadn't said it before.
+    pub(super) fn bye(&self, node: &NodeId, id: u64) -> bool {
+        match self.nodes().get_mut(node) {
+            Some(NodeState::Linked(link)) if link.id == id && !link.bye => {
+                link.bye = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Ends the grace that started when the link `id` to `node` ended or said `Bye`. Returns whether the node's members
+    /// are to go: no other link has settled since. A link that said `Bye` and is still open closes.
+    pub(super) fn expire(&self, node: &NodeId, id: u64) -> bool {
+        let mut nodes = self.nodes();
+        let expired = match nodes.get(node) {
+            Some(NodeState::Lost { link }) => *link == id,
+            Some(NodeState::Linked(link)) if link.id == id && link.bye => {
+                link.closer.close("said bye");
+                true
+            }
+            _ => false,
+        };
+        if expired {
+            nodes.remove(node);
+        }
+
+        expired
+    }
+
+    /// Whether the link `id` is `node`'s settled link, so what it says of the node's members holds.
+    pub(super) fn is_current(&self, node: &NodeId, id: u64) -> bool {
+        self.nodes()
+            .get(node)
+            .and_then(NodeState::link)
+            .is_some_and(|link| link.id == id)
+    }
+
+    /// Whether `node` said `Bye` on the link `id`.
+    pub(super) fn said_bye(&self, node: &NodeId, id: u64) -> bool {
+        self.nodes()
+            .get(node)
+            .and_then(NodeState::link)
+            .is_some_and(|link| link.id == id && link.bye)
     }
 
     /// Resolves once this node has no open link to `node`.
@@ -281,6 +398,36 @@ impl Peers {
     }
 }
 
+/// Keeps a node from settling links with another, until dropped.
+#[cfg(test)]
+pub(crate) struct HeldLink {
+    peers: Peers,
+    node: NodeId,
+}
+
+#[cfg(test)]
+impl Peers {
+    /// Closes the link to `node`, and settles no other with it until the returned guard drops.
+    pub(super) fn hold(&self, node: &NodeId) -> HeldLink {
+        lock(&self.0.held).insert(node.clone());
+        if let Some(link) = self.nodes().get(node).and_then(NodeState::open_link) {
+            link.closer.close("dropped by a test");
+        }
+
+        HeldLink {
+            peers: self.clone(),
+            node: node.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for HeldLink {
+    fn drop(&mut self) {
+        lock(&self.peers.0.held).remove(&self.node);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,7 +438,7 @@ mod tests {
         let peers = Peers::new(log);
         let node = NodeId::random();
         // `Settled` fills a queue of one...
-        let Ok(settled) = peers.settle(&node, true, 1) else {
+        let Ok(settled) = peers.settle(&node, Side::Arbiter, 1, Vec::new()) else {
             panic!("the first link settles");
         };
         assert_eq!(peers.connected(), 1);
@@ -308,23 +455,32 @@ mod tests {
     async fn the_arbiter_settles_one_link_per_node() {
         let peers = Peers::new(Log::default());
         let node = NodeId::random();
-        let Ok(first) = peers.settle(&node, true, 8) else {
+        let Ok(first) = peers.settle(&node, Side::Arbiter, 8, Vec::new()) else {
             panic!("the first link settles");
         };
-        assert!(matches!(peers.settle(&node, true, 8), Err(Unsettled::Duplicate)));
+        assert!(matches!(
+            peers.settle(&node, Side::Arbiter, 8, Vec::new()),
+            Err(Unsettled::Duplicate)
+        ));
 
         // The other node settles whatever the arbiter settled, closing the link it replaces...
-        let Ok(second) = peers.settle(&node, false, 8) else {
+        let Ok(second) = peers.settle(&node, Side::Other { order: first.id }, 8, Vec::new()) else {
             panic!("a link the arbiter settled settles");
         };
         assert_eq!(first.closer.closed().await, "replaced by a newer link");
-        peers.remove(&node, first.id);
+        assert!(!peers.remove(&node, first.id), "a replaced link starts no grace");
         assert_eq!(peers.connected(), 1);
-        peers.remove(&node, second.id);
+        assert!(
+            peers.remove(&node, second.id),
+            "the node's own link starts its crash grace"
+        );
         assert_eq!(peers.connected(), 0);
 
         peers.stop();
-        assert!(matches!(peers.settle(&node, true, 8), Err(Unsettled::Stopped)));
+        assert!(matches!(
+            peers.settle(&node, Side::Arbiter, 8, Vec::new()),
+            Err(Unsettled::Stopped)
+        ));
     }
 
     /// The question `ask` queued on a link, read from the link's queue.
@@ -357,10 +513,10 @@ mod tests {
     async fn a_peer_that_never_answers_is_left_out_after_the_timeout() {
         let peers = Peers::new(Log::default());
         let (quiet, answering) = (NodeId::random(), NodeId::random());
-        let Ok(mut quiet_link) = peers.settle(&quiet, true, 8) else {
+        let Ok(mut quiet_link) = peers.settle(&quiet, Side::Arbiter, 8, Vec::new()) else {
             panic!("the link settles");
         };
-        let Ok(mut answering_link) = peers.settle(&answering, true, 8) else {
+        let Ok(mut answering_link) = peers.settle(&answering, Side::Arbiter, 8, Vec::new()) else {
             panic!("the link settles");
         };
 
@@ -371,13 +527,13 @@ mod tests {
         });
         let id = asked(&mut answering_link.queue).await;
         assert_eq!(asked(&mut quiet_link.queue).await, id);
-        peers.answered(&answering, id, Reply::Connections { count: 2 }, true);
+        peers.answered(&answering, answering_link.id, id, Reply::Connections { count: 2 }, true);
 
         assert_eq!(asking.await.unwrap(), [Reply::Connections { count: 2 }]);
         assert_eq!(started.elapsed(), Duration::from_secs(1));
         assert_eq!(peers.0.questions.open_count(), 0);
         // A late answer is dropped...
-        peers.answered(&quiet, id, Reply::Connections { count: 5 }, true);
+        peers.answered(&quiet, quiet_link.id, id, Reply::Connections { count: 5 }, true);
         assert_eq!(peers.0.questions.open_count(), 0);
     }
 
@@ -385,10 +541,10 @@ mod tests {
     async fn a_question_ends_once_each_peer_answered_or_lost_its_link() {
         let peers = Peers::new(Log::default());
         let (lost, answering) = (NodeId::random(), NodeId::random());
-        let Ok(lost_link) = peers.settle(&lost, true, 8) else {
+        let Ok(lost_link) = peers.settle(&lost, Side::Arbiter, 8, Vec::new()) else {
             panic!("the link settles");
         };
-        let Ok(mut answering_link) = peers.settle(&answering, true, 8) else {
+        let Ok(mut answering_link) = peers.settle(&answering, Side::Arbiter, 8, Vec::new()) else {
             panic!("the link settles");
         };
 
@@ -400,7 +556,7 @@ mod tests {
         let id = asked(&mut answering_link.queue).await;
         lost_link.closer.close("closed by peer");
         peers.remove(&lost, lost_link.id);
-        peers.answered(&answering, id, Reply::Connections { count: 2 }, true);
+        peers.answered(&answering, answering_link.id, id, Reply::Connections { count: 2 }, true);
 
         assert_eq!(asking.await.unwrap(), [Reply::Connections { count: 2 }]);
         assert_eq!(started.elapsed(), Duration::ZERO);
@@ -412,7 +568,7 @@ mod tests {
         let peers = Peers::new(Log::default());
         let node = NodeId::random();
         // `Settled` fills a queue of one...
-        let Ok(settled) = peers.settle(&node, true, 1) else {
+        let Ok(settled) = peers.settle(&node, Side::Arbiter, 1, Vec::new()) else {
             panic!("the link settles");
         };
 
@@ -423,5 +579,71 @@ mod tests {
 
         assert_eq!(replies.await.expect("an answer at once"), []);
         assert!(settled.closer.is_closed());
+    }
+
+    #[tokio::test]
+    async fn a_link_the_arbiter_settled_earlier_never_replaces_a_later_one() {
+        let peers = Peers::new(Log::default());
+        let node = NodeId::random();
+        let Ok(later) = peers.settle(&node, Side::Other { order: 5 }, 8, Vec::new()) else {
+            panic!("the link settles");
+        };
+
+        // The arbiter's `Settled` for an earlier link is read only now...
+        assert!(matches!(
+            peers.settle(&node, Side::Other { order: 4 }, 8, Vec::new()),
+            Err(Unsettled::Stale)
+        ));
+        assert!(!later.closer.is_closed());
+        assert!(peers.is_current(&node, later.id));
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_is_queued_after_settled_and_before_anything_sent_later() {
+        let peers = Peers::new(Log::default());
+        let node = NodeId::random();
+        let snapshot = wire::encode(&Envelope::Bye);
+        let Ok(mut settled) = peers.settle(&node, Side::Arbiter, 8, vec![snapshot]) else {
+            panic!("the link settles");
+        };
+        peers.send_all(&Envelope::Terminate {
+            app: "app".into(),
+            user: "1".into(),
+        });
+
+        let mut queued = Vec::new();
+        while let Ok(text) = settled.queue.try_recv() {
+            queued.push(wire::decode(&text).unwrap());
+        }
+        assert!(matches!(queued[0], Envelope::Settled { link } if link == settled.id));
+        assert_eq!(queued[1], Envelope::Bye);
+        assert!(matches!(queued[2], Envelope::Terminate { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_grace_ends_only_for_the_link_that_started_it() {
+        let peers = Peers::new(Log::default());
+        let node = NodeId::random();
+        let Ok(first) = peers.settle(&node, Side::Arbiter, 8, Vec::new()) else {
+            panic!("the link settles");
+        };
+        first.closer.close("closed by peer");
+        assert!(peers.remove(&node, first.id));
+
+        // A link settles again before the grace ends...
+        let Ok(second) = peers.settle(&node, Side::Arbiter, 8, Vec::new()) else {
+            panic!("the link settles again");
+        };
+        assert!(!peers.expire(&node, first.id));
+        assert!(peers.is_current(&node, second.id));
+
+        // `Bye` once: its grace ends while the link is open, which closes it, and its end starts no other grace...
+        assert!(peers.bye(&node, second.id));
+        assert!(!peers.bye(&node, second.id));
+        assert!(peers.said_bye(&node, second.id));
+        assert!(peers.expire(&node, second.id));
+        assert_eq!(second.closer.closed().await, "said bye");
+        assert!(!peers.remove(&node, second.id));
+        assert!(!peers.expire(&node, second.id));
     }
 }
