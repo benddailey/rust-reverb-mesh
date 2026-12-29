@@ -12,7 +12,9 @@
 //! 1. an application's presence gate (Task 11),
 //! 2. a channel shard,
 //! 3. a channel's lock,
-//! 4. the mesh's link table (`mesh::Peers`), which nothing holds while calling into an
+//! 4. the mesh's address directory (`mesh::dialer::Directory`), which the dialers hold while asking
+//!    whether a node is linked, and nothing holds while calling into an application or its channels,
+//! 5. the mesh's link table (`mesh::Peers`), which nothing holds while calling into an
 //!    application or its channels.
 
 use std::collections::HashMap;

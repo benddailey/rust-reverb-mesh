@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use futures_util::StreamExt as _;
 use futures_util::future::join_all;
+use futures_util::stream::FuturesUnordered;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -128,55 +130,76 @@ impl Directory {
 pub(super) async fn resolve(mesh: Arc<Mesh>, readiness: Arc<watch::Sender<Readiness>>) {
     let timing = mesh.settings.timing.clone();
     let mut dialers = JoinSet::new();
-    let mut first = true;
+    let mut lookups = FuturesUnordered::new();
     let mut rounds = interval(timing.resolve_every);
     rounds.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // The first round's lookups still to finish, and the first dial attempts they started...
+    let mut first = Some((mesh.settings.peers.len(), Vec::new()));
+    if mesh.settings.peers.is_empty() {
+        ready(&readiness);
+    }
+    let mut round = 0u32;
 
     loop {
-        rounds.tick().await;
-        // Dialers that ended, having reached this server itself, are done...
-        while dialers.try_join_next().is_some() {}
+        tokio::select! {
+            _ = rounds.tick() => {
+                // Dialers that ended, having reached this server itself, are done...
+                while dialers.try_join_next().is_some() {}
+                // Each lookup is handled as it finishes, so a name that hangs delays only itself...
+                for entry in &mesh.settings.peers {
+                    lookups.push(lookup(entry.clone(), round, timing.dial_timeout));
+                }
+                round += 1;
+            }
+            Some((entry, round, result)) = lookups.next() => {
+                let mut attempts = Vec::new();
+                match result {
+                    // A name that fails to resolve keeps the addresses it had, which may only be a hiccup...
+                    Ok(addresses) if addresses.is_empty() => mesh.resolve_failed(&entry, "no addresses".into()),
+                    Err(reason) => mesh.resolve_failed(&entry, reason),
+                    Ok(addresses) => {
+                        let added = lock(&mesh.directory).resolved(&entry, addresses);
+                        for address in added {
+                            let Some(wanted) = lock(&mesh.directory).wanted(address) else {
+                                continue;
+                            };
+                            let (ended, attempt) = oneshot::channel();
+                            attempts.push(attempt);
+                            dialers.spawn(dial(Arc::clone(&mesh), address, wanted, ended));
+                        }
+                    }
+                }
 
-        let lookups = mesh.settings.peers.iter().map(|entry| async move {
-            let lookup = lookup_host((entry.host.as_str(), entry.port));
-            let result = match timeout(timing.resolve_every.max(timing.dial_timeout), lookup).await {
-                Ok(result) => result
-                    .map(Iterator::collect::<Vec<_>>)
-                    .map_err(|error| error.to_string()),
-                Err(_) => Err("timed out".to_owned()),
-            };
-            (entry, result)
-        });
-        let mut attempts = Vec::new();
-        for (entry, result) in join_all(lookups).await {
-            match result {
-                // A name that fails to resolve keeps the addresses it had, which may only be a hiccup...
-                Ok(addresses) if addresses.is_empty() => mesh.resolve_failed(entry, "no addresses".into()),
-                Err(reason) => mesh.resolve_failed(entry, reason),
-                Ok(addresses) => {
-                    let added = lock(&mesh.directory).resolved(entry, addresses);
-                    for address in added {
-                        let Some(wanted) = lock(&mesh.directory).wanted(address) else {
-                            continue;
-                        };
-                        let (ended, attempt) = oneshot::channel();
-                        attempts.push(attempt);
-                        dialers.spawn(dial(Arc::clone(&mesh), address, wanted, ended));
+                if round == 0
+                    && let Some((left, first_attempts)) = &mut first
+                {
+                    first_attempts.append(&mut attempts);
+                    *left -= 1;
+                    if *left == 0 {
+                        let (_, first_attempts) = first.take().expect("the first round is in progress");
+                        let readiness = Arc::clone(&readiness);
+                        // A dialer that ends drops its sender, which counts as its first attempt having ended...
+                        dialers.spawn(async move {
+                            join_all(first_attempts).await;
+                            ready(&readiness);
+                        });
                     }
                 }
             }
         }
-
-        if first {
-            first = false;
-            let readiness = Arc::clone(&readiness);
-            // A dialer that ends drops its sender, which counts as its first attempt having ended...
-            dialers.spawn(async move {
-                join_all(attempts).await;
-                ready(&readiness);
-            });
-        }
     }
+}
+
+/// Looks up `entry`, giving up after `within`.
+async fn lookup(entry: PeerEntry, round: u32, within: Duration) -> (PeerEntry, u32, Result<Vec<SocketAddr>, String>) {
+    let result = match timeout(within, lookup_host((entry.host.as_str(), entry.port))).await {
+        Ok(result) => result
+            .map(Iterator::collect::<Vec<_>>)
+            .map_err(|error| error.to_string()),
+        Err(_) => Err("timed out".to_owned()),
+    };
+
+    (entry, round, result)
 }
 
 /// Marks the server ready, unless it has moved on to draining.
