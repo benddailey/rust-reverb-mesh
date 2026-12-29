@@ -7,6 +7,7 @@
 
 pub(crate) mod config;
 mod dialer;
+pub(crate) mod gather;
 pub(crate) mod handshake;
 pub(crate) mod keys;
 mod link;
@@ -33,7 +34,7 @@ use self::config::{MeshSettings, PeerEntry};
 use self::handshake::{Identity, Refusal};
 pub(crate) use self::peers::Peers;
 use self::socket::PeerSocket;
-use self::wire::Envelope;
+use self::wire::{Envelope, Question};
 use crate::config::reverb::Reverb;
 use crate::server::{Activity, App, Log, Readiness};
 
@@ -85,8 +86,6 @@ pub(crate) struct Mesh {
     identity: Identity,
     settings: MeshSettings,
     peers: Peers,
-    // Tasks 9 to 11 hand peers' messages to the applications.
-    #[allow(dead_code)]
     apps: Vec<Arc<App>>,
     /// Where peers listen: `{ws|wss}://` and the path prefix around their addresses.
     scheme: &'static str,
@@ -227,8 +226,8 @@ impl Mesh {
             Envelope::Unknown => self.ignore(from, "a message of an unknown type"),
             // Task 10 delivers frames to local subscribers and terminates users' connections.
             Envelope::Deliver { .. } | Envelope::Terminate { .. } => {}
-            // Task 9 answers questions and hands answers to whoever asked.
-            Envelope::Ask { .. } | Envelope::Answer { .. } => {}
+            Envelope::Ask { id, question } => self.answer(from, id, &question),
+            Envelope::Answer { id, reply } => self.peers.answered(from, id, reply),
             // Task 11 keeps other nodes' presence members, and their grace periods.
             Envelope::Joined { .. } | Envelope::Left { .. } | Envelope::Snapshot { .. } | Envelope::Bye => {}
             // The handshake's and settling's messages have no place on a settled link.
@@ -239,6 +238,21 @@ impl Mesh {
             | Envelope::Settled
             | Envelope::Refuse { .. } => self.ignore(from, "a handshake message on a settled link"),
         }
+    }
+
+    /// Answers `from`'s question `id` with this server's own facts, on the link it came by. A question about an app
+    /// this server doesn't serve goes unanswered.
+    fn answer(&self, from: &NodeId, id: u64, question: &Question) {
+        let (Question::Connections { app: app_id } | Question::Facts { app: app_id, .. }) = question;
+        let Some(app) = self.apps.iter().find(|app| app.id() == app_id) else {
+            return self.ignore(
+                from,
+                &format!("a question about the app `{app_id}`, which this server doesn't serve"),
+            );
+        };
+
+        let reply = app.local_facts(question);
+        self.peers.send_to(from, &Envelope::Answer { id, reply });
     }
 
     fn ignore(&self, from: &NodeId, what: &str) {

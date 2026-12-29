@@ -134,8 +134,11 @@ pub(super) async fn events(signed: Signed) -> Result<Response, Refusal> {
         body.get("socket_id").and_then(Value::as_str),
     );
 
+    // Mesh addition: the details are gathered from the cluster once the event is published...
     Ok(match body.get("info").and_then(Value::as_str) {
-        Some(info) => Json(json!({ "channels": signed.app.info(&channels, &Info::parse(info)) })).into_response(),
+        Some(info) => {
+            Json(json!({ "channels": signed.app.cluster_info(&channels, &Info::parse(info)).await })).into_response()
+        }
         None => Json(json!({})).into_response(),
     })
 }
@@ -177,6 +180,11 @@ pub(super) async fn batch_events(signed: Signed) -> Result<Response, Refusal> {
     }
     errors.respond()?;
 
+    // Mesh addition: in a cluster, every event is published before the details are gathered...
+    if signed.app.is_clustered() {
+        return Ok(cluster_batch_events(&signed.app, batch).await);
+    }
+
     let mut results = Vec::new();
     for item in batch {
         let channel = item["channel"].as_str().unwrap_or_default().to_owned();
@@ -201,6 +209,38 @@ pub(super) async fn batch_events(signed: Signed) -> Result<Response, Refusal> {
     Ok(Json(json!({ "batch": batch })).into_response())
 }
 
+/// Mesh addition: publishes a validated batch, then gathers the details its events ask for from the whole cluster, with
+/// one question for all of them.
+async fn cluster_batch_events(app: &App, batch: &[Value]) -> Response {
+    let mut asked = Vec::new();
+    for item in batch {
+        let channel = item["channel"].as_str().unwrap_or_default().to_owned();
+        app.publish(
+            item["name"].as_str().unwrap_or_default(),
+            item["data"].as_str().unwrap_or_default(),
+            std::slice::from_ref(&channel),
+            item.get("socket_id").and_then(Value::as_str),
+        );
+        if let Some(info) = item.get("info").and_then(Value::as_str) {
+            asked.push((channel, Info::parse(info)));
+        }
+    }
+
+    if asked.is_empty() {
+        return Json(json!({ "batch": {} })).into_response();
+    }
+    let mut details = app.cluster_each(&asked).await.into_iter();
+    let batch: Vec<Value> = batch
+        .iter()
+        .map(|item| match item.get("info").and_then(Value::as_str) {
+            Some(_) => details.next().unwrap_or_else(|| json!({})),
+            None => json!({}),
+        })
+        .collect();
+
+    Json(json!({ "batch": batch })).into_response()
+}
+
 /// `GET /apps/{app}/channels`: the channels with subscribers, optionally those whose names start
 /// with `filter_by_prefix`.
 pub(super) async fn channels(signed: Signed) -> Response {
@@ -211,13 +251,21 @@ pub(super) async fn channels(signed: Signed) -> Response {
         .unwrap_or_default();
     let info = Info::parse(signed.query.get("info").map(String::as_str).unwrap_or_default());
 
-    Json(json!({ "channels": signed.app.channels(prefix, &info) })).into_response()
+    // Mesh addition: for the whole cluster...
+    Json(json!({ "channels": signed.app.cluster_channels(prefix, &info).await })).into_response()
 }
 
 /// `GET /apps/{app}/channels/{channel}`: one channel's details.
 pub(super) async fn channel(Path((_, channel)): Path<(String, String)>, signed: Signed) -> Response {
     let info = Info::parse(signed.query.get("info").map(String::as_str).unwrap_or_default()).with("occupied");
-    Json(signed.app.channel_info(&channel, &info)).into_response()
+    // Mesh addition: for the whole cluster...
+    let details = signed
+        .app
+        .cluster_info(std::slice::from_ref(&channel), &info)
+        .await
+        .remove(&channel)
+        .unwrap_or_else(|| json!({}));
+    Json(details).into_response()
 }
 
 /// `GET /apps/{app}/channels/{channel}/users`: the user IDs subscribed to a presence channel.
@@ -235,7 +283,8 @@ pub(super) async fn channel_users(Path((_, channel)): Path<(String, String)>, si
 
 /// `GET /apps/{app}/connections`: how many connections are subscribed to a channel.
 pub(super) async fn connections(signed: Signed) -> Response {
-    Json(json!({ "connections": signed.app.subscribed_connections() })).into_response()
+    // Mesh addition: for the whole cluster...
+    Json(json!({ "connections": signed.app.cluster_connections().await })).into_response()
 }
 
 /// `POST /apps/{app}/users/{user}/terminate_connections`: closes every connection of a presence

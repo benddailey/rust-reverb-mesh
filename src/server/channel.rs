@@ -14,7 +14,7 @@ use super::frame::{self, Frame};
 // Mesh addition: other nodes' presence members.
 use super::presence::{self, RemoteMembers, member_key};
 use crate::mesh::NodeId;
-use crate::mesh::wire::Member;
+use crate::mesh::wire::{Cached, Facts, Member};
 
 /// The next socket ID's sequence number, which keeps every ID the process hands out unique.
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -69,8 +69,9 @@ enum Cache {
     Off,
     /// The channel replays events, but hasn't had one yet.
     Empty,
-    /// The latest event, which new subscribers receive.
-    Event(Frame),
+    /// The latest event, which new subscribers receive. Mesh addition: with when the server that accepted it took it
+    /// in, in milliseconds since the UNIX epoch.
+    Event(Frame, u64),
 }
 
 /// A connection's subscription to a channel.
@@ -385,7 +386,7 @@ impl Channel {
     /// Remembers `frame` for later subscribers, if this is a cache channel.
     pub(super) fn remember(&mut self, frame: &Frame) {
         if !matches!(self.cache, Cache::Off) {
-            self.cache = Cache::Event(frame.clone());
+            self.cache = Cache::Event(frame.clone(), presence::now_ms());
         }
     }
 
@@ -395,7 +396,7 @@ impl Channel {
         match &self.cache {
             Cache::Off => None,
             Cache::Empty => Some(frame::cache_miss(name)),
-            Cache::Event(frame) => Some(frame.clone()),
+            Cache::Event(frame, _) => Some(frame.clone()),
         }
     }
 
@@ -408,19 +409,38 @@ impl Channel {
         }
         if info.wants("user_count") && self.kind == Kind::Presence {
             // Mesh addition: other nodes' members too...
-            details.insert("user_count".into(), self.listed().len().into());
+            details.insert("user_count".into(), self.user_count().into());
         }
         if info.wants("subscription_count") && self.kind != Kind::Presence {
             details.insert("subscription_count".into(), self.subscribers.len().into());
         }
         if info.wants("cache")
-            && let Cache::Event(frame) = &self.cache
+            && let Cache::Event(frame, _) = &self.cache
             && let Ok(event) = serde_json::from_str::<Value>(frame.as_str())
         {
             details.insert("cache".into(), event);
         }
 
         details
+    }
+
+    /// Mesh addition: how many users a presence channel has, here or on other nodes.
+    pub(super) fn user_count(&self) -> usize {
+        self.listed().len()
+    }
+
+    /// Mesh addition: what this server tells its peers of the channel: its subscribers here and its cached event.
+    pub(super) fn facts(&self) -> Facts {
+        Facts {
+            subscribers: self.subscribers.len(),
+            cache: match &self.cache {
+                Cache::Event(frame, at) => Some(Cached {
+                    frame: frame.as_str().to_owned(),
+                    at: *at,
+                }),
+                Cache::Off | Cache::Empty => None,
+            },
+        }
     }
 }
 
@@ -489,7 +509,7 @@ impl Info {
         self
     }
 
-    fn wants(&self, attribute: &str) -> bool {
+    pub(super) fn wants(&self, attribute: &str) -> bool {
         self.0.iter().any(|wanted| wanted == attribute)
     }
 }

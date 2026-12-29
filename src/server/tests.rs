@@ -34,7 +34,20 @@ pub(super) fn signed_query(
     body: &[u8],
     timestamp: i64,
 ) -> BTreeMap<String, String> {
-    let mut query = BTreeMap::from([
+    signed_query_with(secret, method, path, BTreeMap::new(), body, timestamp)
+}
+
+/// Mesh addition: like [`signed_query`], signing the request's own `params` too.
+pub(super) fn signed_query_with(
+    secret: &str,
+    method: &str,
+    path: &str,
+    params: BTreeMap<String, String>,
+    body: &[u8],
+    timestamp: i64,
+) -> BTreeMap<String, String> {
+    let mut query = params;
+    query.extend([
         ("auth_key".to_owned(), "key".to_owned()),
         ("auth_timestamp".to_owned(), timestamp.to_string()),
         ("auth_version".to_owned(), "1.0".to_owned()),

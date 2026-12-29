@@ -13,14 +13,14 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep, timeout_at};
 
-use super::tests::{Browser, Refuse, SECRET, front, signed_query};
+use super::tests::{Browser, Refuse, SECRET, front, signed_query_with};
 use super::{Activity, Front, Log, serve, tls};
 use crate::config::reverb::{App as Settings, Reverb, Tls};
 use crate::mesh::config::{MeshSettings, PeerEntry, Timing};
 use crate::mesh::handshake::{Identity, dial};
 use crate::mesh::keys::{apps_fingerprint, keys_from};
 use crate::mesh::socket::{Outgoing, PeerSocket};
-use crate::mesh::wire::{Envelope, PROTOCOL};
+use crate::mesh::wire::{Envelope, PROTOCOL, Question, Reply};
 use crate::mesh::{MeshOptions, NodeId};
 
 /// How long the harness waits for a cluster to reach a state before failing the test.
@@ -214,14 +214,16 @@ impl Node {
         browser
     }
 
-    /// A signed API request to this node; `path` leaves out the server's path prefix.
+    /// A signed API request to this node; `path` leaves out the server's path prefix, and may end in a query.
     async fn api(&self, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
         let body = body.map(|body| body.to_string().into_bytes()).unwrap_or_default();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let query = signed_query(SECRET, method, path, &body, now.try_into().unwrap());
+        let (path, params) = path.split_once('?').unwrap_or((path, ""));
+        let params = url::form_urlencoded::parse(params.as_bytes()).into_owned().collect();
+        let query = signed_query_with(SECRET, method, path, params, &body, now.try_into().unwrap());
         let response = reqwest::Client::new()
             .request(method.parse().unwrap(), format!("{}{path}", self.base))
             .query(&query)
@@ -740,4 +742,221 @@ async fn a_name_that_does_not_resolve_is_logged_and_does_not_hold_up_readiness()
         assert!(Instant::now() < deadline, "not ready after the lookups failed");
         sleep(Duration::from_millis(20)).await;
     }
+}
+
+// The HTTP API, answered for the whole cluster.
+
+/// How long the servers of [`cluster_with_browsers`] wait for answers: the default, so that a busy test machine's slow
+/// answer isn't left out.
+const ASK_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Three servers with browsers on `orders`: one at node 0, two at node 1; and one on `presence-room`, as user 1, at
+/// node 2. Returns the cluster and the browsers, which must stay connected.
+async fn cluster_with_browsers() -> (Cluster, Vec<Browser>) {
+    let cluster = Cluster::start(3, |_, _, mesh| mesh.timing.ask_timeout = ASK_TIMEOUT).await;
+    cluster.settled().await;
+    let mut browsers = Vec::new();
+    for (index, channel) in [(0, "orders"), (1, "orders"), (1, "orders")] {
+        let mut browser = cluster.nodes[index].browser().await;
+        let succeeded = browser.subscribe(channel, None).await;
+        assert_eq!(succeeded["event"], "pusher_internal:subscription_succeeded");
+        browsers.push(browser);
+    }
+    let mut member = cluster.nodes[2].browser().await;
+    let succeeded = member.subscribe("presence-room", Some(json!({ "user_id": 1 }))).await;
+    assert_eq!(succeeded["event"], "pusher_internal:subscription_succeeded");
+    browsers.push(member);
+
+    (cluster, browsers)
+}
+
+#[tokio::test]
+async fn the_api_answers_for_the_whole_cluster() {
+    let (cluster, _browsers) = cluster_with_browsers().await;
+    let node = &cluster.nodes[0];
+
+    let (status, connections) = node.api("GET", "/apps/app/connections", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(connections, json!({ "connections": 4 }));
+
+    let (status, channels) = node
+        .api("GET", "/apps/app/channels?info=subscription_count", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(channels["channels"]["orders"]["subscription_count"], 3, "{channels}");
+    assert!(channels["channels"].get("presence-room").is_some(), "{channels}");
+
+    let (status, orders) = node
+        .api("GET", "/apps/app/channels/orders?info=subscription_count", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(orders, json!({ "occupied": true, "subscription_count": 3 }));
+
+    let (status, room) = node.api("GET", "/apps/app/channels/presence-room", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(room["occupied"], true, "{room}");
+}
+
+#[tokio::test]
+async fn events_with_info_report_cluster_counts() {
+    let (cluster, _browsers) = cluster_with_browsers().await;
+
+    let (status, answer) = cluster.nodes[2]
+        .api(
+            "POST",
+            "/apps/app/events",
+            Some(json!({ "name": "E", "data": "{}", "channel": "orders", "info": "subscription_count" })),
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["channels"]["orders"]["subscription_count"], 3, "{answer}");
+}
+
+#[tokio::test]
+async fn a_dead_peer_makes_answers_undercount_not_fail() {
+    let (mut cluster, _browsers) = cluster_with_browsers().await;
+    // Every node answers before the crash...
+    let (_, connections) = cluster.nodes[0].api("GET", "/apps/app/connections", None).await;
+    assert_eq!(connections, json!({ "connections": 4 }));
+
+    cluster.nodes[1].kill();
+    let started = Instant::now();
+    let (status, connections) = cluster.nodes[0].api("GET", "/apps/app/connections", None).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(status, StatusCode::OK);
+    // Node 0's browser and node 2's member survive...
+    assert_eq!(connections, json!({ "connections": 2 }));
+    assert!(
+        elapsed <= ASK_TIMEOUT + Duration::from_millis(200),
+        "answered after {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn batch_events_gather_once_for_the_events_that_ask() {
+    let (cluster, _browsers) = cluster_with_browsers().await;
+
+    let (status, answer) = cluster.nodes[0]
+        .api(
+            "POST",
+            "/apps/app/batch_events",
+            Some(json!({ "batch": [
+                { "name": "E", "data": "{}", "channel": "orders", "info": "subscription_count" },
+                { "name": "E", "data": "{}", "channel": "orders" },
+                { "name": "E", "data": "{}", "channel": "presence-room", "info": "occupied" },
+            ] })),
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        answer,
+        json!({ "batch": [{ "subscription_count": 3 }, {}, { "occupied": true }] })
+    );
+}
+
+#[tokio::test]
+async fn a_cache_channels_last_event_is_found_on_the_server_holding_it() {
+    let cluster = Cluster::start(2, |_, _, mesh| mesh.timing.ask_timeout = ASK_TIMEOUT).await;
+    cluster.settled().await;
+    let mut browser = cluster.nodes[1].browser().await;
+    browser.subscribe("cache-prices", None).await;
+    let (status, _) = cluster.nodes[1]
+        .api(
+            "POST",
+            "/apps/app/events",
+            Some(json!({ "name": "PriceChanged", "channel": "cache-prices", "data": "{\"price\":10}" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, details) = cluster.nodes[0]
+        .api(
+            "GET",
+            "/apps/app/channels/cache-prices?info=cache,subscription_count",
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        details,
+        json!({
+            "occupied": true,
+            "subscription_count": 1,
+            "cache": { "event": "PriceChanged", "channel": "cache-prices", "data": "{\"price\":10}" },
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_question_about_an_app_this_server_does_not_serve_goes_unanswered() {
+    let mut cluster = Cluster::start(1, |_, _, _| {}).await;
+    let me = fake_peer();
+    let mut socket = link_by_hand(&cluster.nodes[0], &me).await;
+
+    for (id, app) in [(7, "other"), (8, "app")] {
+        let question = Question::Connections { app: app.into() };
+        socket.send(&Envelope::Ask { id, question }).await.unwrap();
+    }
+
+    // The first answer is to the second question...
+    let answer = tokio::time::timeout(PATIENCE, socket.recv_envelope())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        answer,
+        Some(Envelope::Answer {
+            id: 8,
+            reply: Reply::Connections { count: 0 }
+        })
+    );
+    let ignored = cluster
+        .first_logged(&[0], |activity| match activity {
+            Activity::PeerIgnored { node, what } => Some((node.clone(), what.clone())),
+            _ => None,
+        })
+        .await;
+    let (_, (node, what)) = ignored.expect("the question to be logged");
+    assert_eq!(node, me.node);
+    assert!(what.contains("`other`"), "{what}");
+}
+
+#[tokio::test]
+async fn a_peer_that_never_answers_holds_the_api_only_until_the_timeout() {
+    let cluster = Cluster::start(1, |_, _, _| {}).await;
+    let ask_timeout = Timing::fast().ask_timeout;
+    let node = &cluster.nodes[0];
+    let _browser = {
+        let mut browser = node.browser().await;
+        browser.subscribe("orders", None).await;
+        browser
+    };
+    // A peer that keeps its link alive and answers nothing...
+    let (mut sink, stream) = link_by_hand(node, &fake_peer()).await.split();
+    let pinging = tokio::spawn(async move {
+        loop {
+            if sink.send(Outgoing::Ping).await.is_err() {
+                return;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    });
+
+    let started = Instant::now();
+    let (status, connections) = node.api("GET", "/apps/app/connections", None).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(connections, json!({ "connections": 1 }));
+    assert_eq!(node.connected(), 1, "the silent peer was still linked");
+    assert!(
+        elapsed >= ask_timeout && elapsed <= ask_timeout + Duration::from_millis(200),
+        "answered after {elapsed:?}"
+    );
+    pinging.abort();
+    drop(stream);
 }

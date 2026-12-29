@@ -15,11 +15,14 @@
 //! 4. the mesh's address directory (`mesh::dialer::Directory`), which the dialers hold while asking
 //!    whether a node is linked, and nothing holds while calling into an application or its channels,
 //! 5. the mesh's link table (`mesh::Peers`), which nothing holds while calling into an
-//!    application or its channels.
+//!    application or its channels,
+//! 6. the mesh's open questions (`mesh::gather::Questions`), which nothing holds while taking any
+//!    other lock.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use serde_json::{Map, Value};
 
@@ -32,6 +35,8 @@ use super::{Activity, Log};
 use crate::config::reverb::{App as Settings, ClientEvents};
 use crate::crypt::hmac;
 use crate::mesh::Peers;
+use crate::mesh::gather;
+use crate::mesh::wire::{Facts, Question, Reply};
 
 /// The longest channel name a connection may subscribe to.
 const MAX_CHANNEL_NAME: usize = 164;
@@ -55,9 +60,9 @@ pub(crate) struct App {
     subscribed: AtomicUsize,
     pub(super) log: Log,
     /// Mesh addition: the links to other servers, when scaling is on.
-    // Task 10 sends through them.
-    #[allow(dead_code)]
     peers: Option<Peers>,
+    /// Mesh addition: how long the HTTP API waits for other servers' answers.
+    ask_timeout: Duration,
 }
 
 impl App {
@@ -69,13 +74,16 @@ impl App {
             subscribed: AtomicUsize::new(0),
             log,
             peers: None,
+            ask_timeout: Duration::ZERO,
         }
     }
 
-    /// Mesh addition: the application, sending to other servers through `peers`.
-    pub(super) fn with_peers(self, peers: Peers) -> Self {
+    /// Mesh addition: the application, sending to other servers through `peers` and waiting up to `ask_timeout` for
+    /// their answers.
+    pub(super) fn with_peers(self, peers: Peers, ask_timeout: Duration) -> Self {
         Self {
             peers: Some(peers),
+            ask_timeout,
             ..self
         }
     }
@@ -271,6 +279,173 @@ impl App {
     /// Closes every connection subscribed as the user `user_id`.
     pub(super) fn terminate_user(&self, user_id: &str) {
         self.channels.for_each(|_, channel| lock(channel).close_user(user_id));
+    }
+}
+
+/// Mesh addition: the HTTP API's answers for the whole cluster. Each asks every other server for its own facts, merges
+/// them with this server's, and leaves out a server that doesn't answer in time. Without a mesh, they're this server's
+/// answers, as the methods above give them.
+impl App {
+    /// The application's ID.
+    pub(crate) fn id(&self) -> &str {
+        &self.settings.id
+    }
+
+    /// Whether the application has other servers to ask.
+    pub(super) fn is_clustered(&self) -> bool {
+        self.peers.is_some()
+    }
+
+    /// This server's own answer to `selection`: its subscribed connections, or the subscribers and cached event of the
+    /// channels it holds among those `selection` names or whose names start with its prefix.
+    pub(crate) fn local_facts(&self, selection: &Question) -> Reply {
+        let (prefix, names) = match selection {
+            Question::Connections { .. } => {
+                return Reply::Connections {
+                    count: self.subscribed_connections(),
+                };
+            }
+            Question::Facts { prefix, channels, .. } => (prefix.as_deref().unwrap_or_default(), channels),
+        };
+        let mut channels = BTreeMap::new();
+        match names {
+            Some(names) => {
+                for name in names.iter().filter(|name| name.starts_with(prefix)) {
+                    if let Some(facts) = self.peek(name, |channel| channel.facts()) {
+                        channels.insert(name.clone(), facts);
+                    }
+                }
+            }
+            None => self.channels.for_each(|name, channel| {
+                let channel = lock(channel);
+                if name.starts_with(prefix) && !channel.is_empty() {
+                    channels.insert(name.clone(), channel.facts());
+                }
+            }),
+        }
+
+        Reply::Facts { channels }
+    }
+
+    /// This server's answer to `question`, and the other servers' answers that came in time.
+    async fn ask(&self, question: Question) -> (Reply, Vec<Reply>) {
+        let local = self.local_facts(&question);
+        let replies = match &self.peers {
+            Some(peers) => peers.ask(question, self.ask_timeout).await,
+            None => Vec::new(),
+        };
+
+        (local, replies)
+    }
+
+    /// The cluster's facts of each named channel; a channel no server holds is left out.
+    async fn cluster_facts(&self, channels: &[String]) -> BTreeMap<String, Facts> {
+        let (local, replies) = self
+            .ask(Question::Facts {
+                app: self.settings.id.clone(),
+                prefix: None,
+                channels: Some(channels.to_vec()),
+            })
+            .await;
+
+        gather::merge_channels(local, replies)
+    }
+
+    /// The details of each named channel, for the whole cluster.
+    pub(super) async fn cluster_info(&self, channels: &[String], info: &Info) -> Map<String, Value> {
+        if !self.is_clustered() {
+            return self.info(channels, info);
+        }
+        let facts = self.cluster_facts(channels).await;
+
+        channels
+            .iter()
+            .map(|name| {
+                let details = self.cluster_details(name, facts.get(name).cloned().unwrap_or_default(), info);
+                (name.clone(), details)
+            })
+            .collect()
+    }
+
+    /// The details each `(channel, info)` pair asks for, for the whole cluster, from one question to the other servers.
+    pub(super) async fn cluster_each(&self, asked: &[(String, Info)]) -> Vec<Value> {
+        if !self.is_clustered() {
+            return asked.iter().map(|(name, info)| self.channel_info(name, info)).collect();
+        }
+        let names: Vec<String> = asked.iter().map(|(name, _)| name.clone()).collect();
+        let facts = self.cluster_facts(&names).await;
+
+        asked
+            .iter()
+            .map(|(name, info)| self.cluster_details(name, facts.get(name).cloned().unwrap_or_default(), info))
+            .collect()
+    }
+
+    /// The details of each channel with subscribers on some server whose name starts with `prefix`.
+    pub(super) async fn cluster_channels(&self, prefix: &str, info: &Info) -> Map<String, Value> {
+        if !self.is_clustered() {
+            return self.channels(prefix, info);
+        }
+        let (local, replies) = self
+            .ask(Question::Facts {
+                app: self.settings.id.clone(),
+                prefix: Some(prefix.to_owned()),
+                channels: None,
+            })
+            .await;
+
+        // The merged facts come sorted by name...
+        gather::merge_channels(local, replies)
+            .into_iter()
+            .filter(|(_, facts)| facts.subscribers > 0)
+            .map(|(name, facts)| {
+                let details = self.cluster_details(&name, facts, info);
+                (name, details)
+            })
+            .collect()
+    }
+
+    /// How many connections are subscribed to at least one channel, on every server.
+    pub(super) async fn cluster_connections(&self) -> usize {
+        if !self.is_clustered() {
+            return self.subscribed_connections();
+        }
+        let (local, replies) = self
+            .ask(Question::Connections {
+                app: self.settings.id.clone(),
+            })
+            .await;
+
+        gather::add_connections(local, replies)
+    }
+
+    /// The details `info` asks for of the channel `name`, from the cluster's merged `facts`. Presence members are
+    /// replicated, so a presence channel's users are counted here.
+    fn cluster_details(&self, name: &str, facts: Facts, info: &Info) -> Value {
+        let kind = Channel::kind_of(name);
+        let mut details = Map::new();
+        if info.wants("occupied") {
+            details.insert("occupied".into(), (facts.subscribers > 0).into());
+        }
+        if info.wants("user_count")
+            && kind == Kind::Presence
+            && let Some(users) = self
+                .peek(name, |channel| is_listed(channel).then(|| channel.user_count()))
+                .flatten()
+        {
+            details.insert("user_count".into(), users.into());
+        }
+        if info.wants("subscription_count") && kind != Kind::Presence && facts.subscribers > 0 {
+            details.insert("subscription_count".into(), facts.subscribers.into());
+        }
+        if info.wants("cache")
+            && let Some(cached) = facts.cache
+            && let Ok(event) = serde_json::from_str::<Value>(&cached.frame)
+        {
+            details.insert("cache".into(), event);
+        }
+
+        Value::Object(details)
     }
 }
 

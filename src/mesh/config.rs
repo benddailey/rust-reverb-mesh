@@ -52,7 +52,7 @@ fn parse_entry(entry: &str, default_port: u16) -> Result<PeerEntry, String> {
 }
 
 /// Every interval and deadline the mesh uses.
-// Tasks 9 and 11 use `ask_timeout`, `crash_grace` and `bye_grace`, which nothing reads yet.
+// Task 11 uses `crash_grace` and `bye_grace`, which nothing reads yet.
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct Timing {

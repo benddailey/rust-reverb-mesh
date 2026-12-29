@@ -108,13 +108,16 @@ async fn serve(
 ) -> std::io::Result<()> {
     // Mesh addition: the links exist before the applications, which send through them...
     let peers = mesh.as_ref().map(|_| Peers::new(log.clone()));
+    let ask_timeout = mesh
+        .as_ref()
+        .map_or(Duration::ZERO, |options| options.settings.timing.ask_timeout);
     let apps: Vec<Arc<App>> = settings
         .apps
         .iter()
         .map(|app| {
             let app = App::new(app.clone(), log.clone());
             Arc::new(match &peers {
-                Some(peers) => app.with_peers(peers.clone()),
+                Some(peers) => app.with_peers(peers.clone(), ask_timeout),
                 None => app,
             })
         })
