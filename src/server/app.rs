@@ -296,22 +296,27 @@ impl App {
         self.peers.is_some()
     }
 
-    /// This server's own answer to `selection`: its subscribed connections, or the subscribers and cached event of the
-    /// channels it holds among those `selection` names or whose names start with its prefix.
+    /// This server's own answer to `selection`: its subscribed connections, or the subscribers (and cached event, if
+    /// asked) of the channels it holds among those `selection` names or whose names start with its prefix.
     pub(crate) fn local_facts(&self, selection: &Question) -> Reply {
-        let (prefix, names) = match selection {
+        let (prefix, names, cache) = match selection {
             Question::Connections { .. } => {
                 return Reply::Connections {
                     count: self.subscribed_connections(),
                 };
             }
-            Question::Facts { prefix, channels, .. } => (prefix.as_deref().unwrap_or_default(), channels),
+            Question::Facts {
+                prefix,
+                channels,
+                cache,
+                ..
+            } => (prefix.as_deref().unwrap_or_default(), channels, *cache),
         };
         let mut channels = BTreeMap::new();
         match names {
             Some(names) => {
                 for name in names.iter().filter(|name| name.starts_with(prefix)) {
-                    if let Some(facts) = self.peek(name, |channel| channel.facts()) {
+                    if let Some(facts) = self.peek(name, |channel| channel.facts(cache)) {
                         channels.insert(name.clone(), facts);
                     }
                 }
@@ -319,7 +324,7 @@ impl App {
             None => self.channels.for_each(|name, channel| {
                 let channel = lock(channel);
                 if name.starts_with(prefix) && !channel.is_empty() {
-                    channels.insert(name.clone(), channel.facts());
+                    channels.insert(name.clone(), channel.facts(cache));
                 }
             }),
         }
@@ -338,13 +343,15 @@ impl App {
         (local, replies)
     }
 
-    /// The cluster's facts of each named channel; a channel no server holds is left out.
-    async fn cluster_facts(&self, channels: &[String]) -> BTreeMap<String, Facts> {
+    /// The cluster's facts of each named channel, with their cached events if `cache`; a channel no server holds is
+    /// left out.
+    async fn cluster_facts(&self, channels: &[String], cache: bool) -> BTreeMap<String, Facts> {
         let (local, replies) = self
             .ask(Question::Facts {
                 app: self.settings.id.clone(),
                 prefix: None,
                 channels: Some(channels.to_vec()),
+                cache,
             })
             .await;
 
@@ -356,7 +363,7 @@ impl App {
         if !self.is_clustered() {
             return self.info(channels, info);
         }
-        let facts = self.cluster_facts(channels).await;
+        let facts = self.cluster_facts(channels, info.wants("cache")).await;
 
         channels
             .iter()
@@ -373,7 +380,8 @@ impl App {
             return asked.iter().map(|(name, info)| self.channel_info(name, info)).collect();
         }
         let names: Vec<String> = asked.iter().map(|(name, _)| name.clone()).collect();
-        let facts = self.cluster_facts(&names).await;
+        let cache = asked.iter().any(|(_, info)| info.wants("cache"));
+        let facts = self.cluster_facts(&names, cache).await;
 
         asked
             .iter()
@@ -391,6 +399,7 @@ impl App {
                 app: self.settings.id.clone(),
                 prefix: Some(prefix.to_owned()),
                 channels: None,
+                cache: info.wants("cache"),
             })
             .await;
 
@@ -438,7 +447,9 @@ impl App {
         if info.wants("subscription_count") && kind != Kind::Presence && facts.subscribers > 0 {
             details.insert("subscription_count".into(), facts.subscribers.into());
         }
+        // A channel with no subscribers anywhere doesn't exist, so has no cached event to show...
         if info.wants("cache")
+            && facts.subscribers > 0
             && let Some(cached) = facts.cache
             && let Ok(event) = serde_json::from_str::<Value>(&cached.frame)
         {
@@ -758,6 +769,65 @@ mod tests {
         assert_eq!(
             app.channel_info("presence-x", &Info::parse("occupied,user_count")),
             serde_json::json!({ "occupied": false, "user_count": 1 })
+        );
+    }
+
+    #[test]
+    fn local_facts_carry_cached_events_only_when_asked() {
+        let app = Arc::new(App::new(Settings::new("app", "key", "secret"), Log::default()));
+        let (outbox, _inbox) = Outbox::new();
+        let mut session = app.open(outbox).unwrap();
+        session.subscribe(subscription("cache-prices")).unwrap();
+        app.publish("PriceChanged", "{}", &["cache-prices".to_owned()], None);
+
+        let facts = |cache| {
+            let question = Question::Facts {
+                app: "app".into(),
+                prefix: None,
+                channels: None,
+                cache,
+            };
+            let Reply::Facts { channels } = app.local_facts(&question) else {
+                panic!("a facts reply");
+            };
+            channels["cache-prices"].clone()
+        };
+
+        assert_eq!(
+            facts(false),
+            Facts {
+                subscribers: 1,
+                cache: None
+            }
+        );
+        let with_cache = facts(true);
+        assert_eq!(with_cache.subscribers, 1);
+        assert!(
+            with_cache
+                .cache
+                .is_some_and(|cached| cached.frame.contains("PriceChanged"))
+        );
+    }
+
+    #[test]
+    fn a_channel_without_subscribers_anywhere_shows_no_cached_event() {
+        let app = App::new(Settings::new("app", "key", "secret"), Log::default());
+        let cached = |subscribers| Facts {
+            subscribers,
+            cache: Some(crate::mesh::wire::Cached {
+                frame: r#"{"event":"E","channel":"cache-x"}"#.into(),
+                at: 1,
+            }),
+        };
+        let info = Info::parse("occupied,cache");
+
+        assert_eq!(
+            app.cluster_details("cache-x", cached(0), &info),
+            serde_json::json!({ "occupied": false })
+        );
+        assert_eq!(
+            app.cluster_details("cache-x", cached(2), &info),
+            serde_json::json!({ "occupied": true, "cache": { "event": "E", "channel": "cache-x" } })
         );
     }
 }

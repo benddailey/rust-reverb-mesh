@@ -188,9 +188,10 @@ impl Peers {
         asking.close()
     }
 
-    /// Takes `node`'s answer to the question `id`; one nobody waits for is dropped.
-    pub(super) fn answered(&self, node: &NodeId, id: u64, reply: Reply) {
-        self.0.questions.answer(node, id, reply);
+    /// Takes a part of `node`'s answer to the question `id`, the final one when `last`; one nobody waits for is
+    /// dropped.
+    pub(super) fn answered(&self, node: &NodeId, id: u64, reply: Reply, last: bool) {
+        self.0.questions.answer(node, id, reply, last);
     }
 
     /// How many nodes this node has a settled link with.
@@ -372,13 +373,13 @@ mod tests {
         });
         let id = asked(&mut answering_link.queue).await;
         assert_eq!(asked(&mut quiet_link.queue).await, id);
-        peers.answered(&answering, id, Reply::Connections { count: 2 });
+        peers.answered(&answering, id, Reply::Connections { count: 2 }, true);
 
         assert_eq!(asking.await.unwrap(), [Reply::Connections { count: 2 }]);
         assert_eq!(started.elapsed(), Duration::from_secs(1));
         assert_eq!(peers.0.questions.open_count(), 0);
         // A late answer is dropped...
-        peers.answered(&quiet, id, Reply::Connections { count: 5 });
+        peers.answered(&quiet, id, Reply::Connections { count: 5 }, true);
         assert_eq!(peers.0.questions.open_count(), 0);
     }
 
@@ -401,7 +402,7 @@ mod tests {
         let id = asked(&mut answering_link.queue).await;
         lost_link.closer.close("closed by peer");
         peers.remove(&lost, lost_link.id);
-        peers.answered(&answering, id, Reply::Connections { count: 2 });
+        peers.answered(&answering, id, Reply::Connections { count: 2 }, true);
 
         assert_eq!(asking.await.unwrap(), [Reply::Connections { count: 2 }]);
         assert_eq!(started.elapsed(), Duration::ZERO);

@@ -53,6 +53,8 @@ pub(crate) enum Question {
         app: String,
         prefix: Option<String>,
         channels: Option<Vec<String>>,
+        /// Whether the answer carries each channel's cached event.
+        cache: bool,
     },
 }
 
@@ -124,9 +126,11 @@ pub(crate) enum Envelope {
         id: u64,
         question: Question,
     },
+    /// One part of the answer to the question `id`; a large `Facts` reply comes in several, the final one `last`.
     Answer {
         id: u64,
         reply: Reply,
+        last: bool,
     },
     Bye,
     #[serde(other)]
@@ -204,6 +208,48 @@ pub(crate) fn snapshot_chunks(app: &str, channels: Vec<ChannelMembers>, max_byte
         .into_iter()
         .enumerate()
         .map(|(i, channels)| snapshot(channels, i + 1 == count))
+        .collect()
+}
+
+/// Splits the answer to the question `id` into envelopes of about `max_bytes` each, as [`snapshot_chunks`] does a
+/// snapshot: always at least one, the final one `last`, each part with at least one channel, so a single channel larger
+/// than `max_bytes` still goes out whole.
+pub(crate) fn answer_chunks(id: u64, reply: Reply, max_bytes: usize) -> Vec<Envelope> {
+    let answer = |reply, last| Envelope::Answer { id, reply, last };
+    let channels = match reply {
+        Reply::Facts { channels } => channels,
+        reply @ Reply::Connections { .. } => return vec![answer(reply, true)],
+    };
+    let base = encode(&answer(
+        Reply::Facts {
+            channels: BTreeMap::new(),
+        },
+        false,
+    ))
+    .len();
+    let mut parts: Vec<BTreeMap<String, Facts>> = Vec::new();
+    let mut current = BTreeMap::new();
+    let mut size = base;
+    for (name, facts) in channels {
+        // "name":{…} plus a separating comma.
+        let entry = serde_json::to_string(&name).expect("a name always serializes").len()
+            + serde_json::to_string(&facts).expect("facts always serialize").len()
+            + 2;
+        if !current.is_empty() && size + entry > max_bytes {
+            parts.push(std::mem::take(&mut current));
+            size = base;
+        }
+        current.insert(name, facts);
+        size += entry;
+    }
+    if !current.is_empty() || parts.is_empty() {
+        parts.push(current);
+    }
+    let count = parts.len();
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, channels)| answer(Reply::Facts { channels }, i + 1 == count))
         .collect()
 }
 
@@ -321,11 +367,22 @@ mod tests {
                     app: "a".into(),
                     prefix: Some("p".into()),
                     channels: Some(vec!["c".into()]),
+                    cache: true,
+                },
+            },
+            Envelope::Ask {
+                id: 3,
+                question: Question::Facts {
+                    app: "a".into(),
+                    prefix: None,
+                    channels: None,
+                    cache: false,
                 },
             },
             Envelope::Answer {
                 id: 1,
                 reply: Reply::Connections { count: 3 },
+                last: true,
             },
             Envelope::Answer {
                 id: 2,
@@ -344,6 +401,7 @@ mod tests {
                         ("d".to_owned(), Facts::default()),
                     ]),
                 },
+                last: false,
             },
             Envelope::Bye,
         ];
@@ -392,6 +450,69 @@ mod tests {
             vec![Envelope::Snapshot {
                 app: "app".into(),
                 channels: vec![],
+                last: true
+            }]
+        );
+    }
+
+    #[test]
+    fn large_answers_split_and_end_with_last() {
+        let facts = |n: usize| Facts {
+            subscribers: n,
+            cache: Some(Cached {
+                frame: "x".repeat(300),
+                at: n as u64,
+            }),
+        };
+        let channels: BTreeMap<String, Facts> = (0..50).map(|n| (format!("cache-{n:02}"), facts(n))).collect();
+        let one = serde_json::to_string(&facts(0)).unwrap().len() + 16;
+        let parts = answer_chunks(
+            7,
+            Reply::Facts {
+                channels: channels.clone(),
+            },
+            2048,
+        );
+        assert!(parts.len() > 5);
+
+        let mut restored = BTreeMap::new();
+        for (i, part) in parts.iter().enumerate() {
+            assert!(
+                encode(part).len() <= 2048 + one,
+                "part {i} is {} bytes",
+                encode(part).len()
+            );
+            let Envelope::Answer {
+                id: 7,
+                reply: Reply::Facts { channels },
+                last,
+            } = part
+            else {
+                panic!("not a facts answer: {part:?}")
+            };
+            assert_eq!(*last, i == parts.len() - 1);
+            assert!(!channels.is_empty());
+            restored.extend(channels.clone());
+        }
+        assert_eq!(restored, channels);
+
+        let empty = Reply::Facts {
+            channels: BTreeMap::new(),
+        };
+        assert_eq!(
+            answer_chunks(7, empty.clone(), 2048),
+            vec![Envelope::Answer {
+                id: 7,
+                reply: empty,
+                last: true
+            }]
+        );
+        let count = Reply::Connections { count: 3 };
+        assert_eq!(
+            answer_chunks(7, count.clone(), 1),
+            vec![Envelope::Answer {
+                id: 7,
+                reply: count,
                 last: true
             }]
         );

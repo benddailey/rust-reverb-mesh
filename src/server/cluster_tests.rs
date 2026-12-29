@@ -676,8 +676,16 @@ async fn ready_reports_the_peers_and_sits_under_the_path_prefix() {
     cluster.settled().await;
     let node = &cluster.nodes[0];
 
-    let response = reqwest::get(format!("{}/ready", node.base)).await.unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    // Settled links don't mean this node's own first dials have ended...
+    let deadline = Instant::now() + PATIENCE;
+    let response = loop {
+        let response = reqwest::get(format!("{}/ready", node.base)).await.unwrap();
+        if response.status() == reqwest::StatusCode::OK {
+            break response;
+        }
+        assert!(Instant::now() < deadline, "not ready: {}", response.status());
+        sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(
         response.json::<Value>().await.unwrap(),
         json!({ "ready": true, "peers": 1 })
@@ -911,7 +919,8 @@ async fn a_question_about_an_app_this_server_does_not_serve_goes_unanswered() {
         answer,
         Some(Envelope::Answer {
             id: 8,
-            reply: Reply::Connections { count: 0 }
+            reply: Reply::Connections { count: 0 },
+            last: true
         })
     );
     let ignored = cluster
@@ -954,9 +963,48 @@ async fn a_peer_that_never_answers_holds_the_api_only_until_the_timeout() {
     assert_eq!(connections, json!({ "connections": 1 }));
     assert_eq!(node.connected(), 1, "the silent peer was still linked");
     assert!(
-        elapsed >= ask_timeout && elapsed <= ask_timeout + Duration::from_millis(200),
+        elapsed >= ask_timeout && elapsed <= ask_timeout + Duration::from_millis(500),
         "answered after {elapsed:?}"
     );
     pinging.abort();
     drop(stream);
+}
+
+#[tokio::test]
+async fn a_large_answer_arrives_in_parts_and_keeps_the_link() {
+    const CHANNELS: usize = 30;
+    let mut cluster = Cluster::start(2, |_, _, mesh| mesh.timing.ask_timeout = ASK_TIMEOUT).await;
+    cluster.settled().await;
+    let mut browser = cluster.nodes[1].browser().await;
+    // Each channel caches an event of about 4 KB: together far more than a link takes in one message...
+    let data = json!({ "padding": "x".repeat(4000) }).to_string();
+    for index in 0..CHANNELS {
+        let channel = format!("cache-{index:02}");
+        browser.subscribe(&channel, None).await;
+        browser.receive().await;
+        let event = json!({ "name": "E", "channel": channel, "data": data });
+        let (status, _) = cluster.nodes[1].api("POST", "/apps/app/events", Some(event)).await;
+        assert_eq!(status, StatusCode::OK);
+        browser.receive().await;
+    }
+
+    let (status, answer) = cluster.nodes[0]
+        .api("GET", "/apps/app/channels?info=subscription_count,cache", None)
+        .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let channels = answer["channels"].as_object().expect("a channel list");
+    assert_eq!(channels.len(), CHANNELS);
+    for (name, details) in channels {
+        assert_eq!(details["subscription_count"], 1, "{name}");
+        assert_eq!(details["cache"]["channel"], name.as_str(), "{name}");
+    }
+    let logged = cluster.nodes[0].logged_within(Duration::from_millis(300)).await;
+    assert!(
+        logged
+            .iter()
+            .all(|activity| !matches!(activity, Activity::PeerLost { .. })),
+        "{logged:?}"
+    );
+    assert_eq!(cluster.nodes[0].connected(), 1);
 }

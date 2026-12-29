@@ -429,16 +429,17 @@ impl Channel {
         self.listed().len()
     }
 
-    /// Mesh addition: what this server tells its peers of the channel: its subscribers here and its cached event.
-    pub(super) fn facts(&self) -> Facts {
+    /// Mesh addition: what this server tells its peers of the channel: its subscribers here and, when `cache` asks
+    /// for it, its cached event.
+    pub(super) fn facts(&self, cache: bool) -> Facts {
         Facts {
             subscribers: self.subscribers.len(),
             cache: match &self.cache {
-                Cache::Event(frame, at) => Some(Cached {
+                Cache::Event(frame, at) if cache => Some(Cached {
                     frame: frame.as_str().to_owned(),
                     at: *at,
                 }),
-                Cache::Off | Cache::Empty => None,
+                Cache::Off | Cache::Empty | Cache::Event(..) => None,
             },
         }
     }

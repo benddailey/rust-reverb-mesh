@@ -59,6 +59,9 @@ pub(crate) fn add_connections(local: Reply, replies: Vec<Reply>) -> usize {
 struct Open {
     /// The nodes still to answer, each with the link the question went out on.
     waiting: HashMap<NodeId, u64>,
+    /// The parts of answers that haven't ended yet, by node.
+    partial: HashMap<NodeId, Vec<Reply>>,
+    /// The parts of every answer that ended.
     replies: Vec<Reply>,
     /// Fires once every node asked has answered, or can't.
     done: Option<oneshot::Sender<()>>,
@@ -91,6 +94,7 @@ impl Questions {
         let (done, answered) = oneshot::channel();
         let mut open = Open {
             waiting,
+            partial: HashMap::new(),
             replies: Vec::new(),
             done: Some(done),
         };
@@ -108,15 +112,23 @@ impl Questions {
         }
     }
 
-    /// Takes `node`'s answer to the question `id`. An answer to a question that's closed, or that `node` wasn't asked
-    /// or already answered, is dropped.
-    pub(super) fn answer(&self, node: &NodeId, id: u64, reply: Reply) {
+    /// Takes a part of `node`'s answer to the question `id`; the answer counts once its `last` part comes, and an
+    /// answer whose last part never comes is left out entirely. A part for a question that's closed, or that `node`
+    /// wasn't asked or already answered, is dropped.
+    pub(super) fn answer(&self, node: &NodeId, id: u64, reply: Reply, last: bool) {
         let mut questions = lock(&self.open);
         let Some(open) = questions.get_mut(&id) else {
             return;
         };
-        if open.waiting.remove(node).is_some() {
-            open.replies.push(reply);
+        if !open.waiting.contains_key(node) {
+            return;
+        }
+        let parts = open.partial.entry(node.clone()).or_default();
+        parts.push(reply);
+        if last {
+            let parts = open.partial.remove(node).unwrap_or_default();
+            open.replies.extend(parts);
+            open.waiting.remove(node);
             open.settle_if_answered();
         }
     }
@@ -126,6 +138,7 @@ impl Questions {
         for open in lock(&self.open).values_mut() {
             if open.waiting.get(node) == Some(&link) {
                 open.waiting.remove(node);
+                open.partial.remove(node);
                 open.settle_if_answered();
             }
         }
@@ -267,10 +280,10 @@ mod tests {
         let (id, mut answered) = questions.open(HashMap::from([(a.clone(), 1), (b.clone(), 2)]));
 
         // A stranger's answer, an answer to another question, and a second answer are dropped...
-        questions.answer(&NodeId::from("c".to_owned()), id, Reply::Connections { count: 9 });
-        questions.answer(&a, id + 1, Reply::Connections { count: 9 });
-        questions.answer(&a, id, Reply::Connections { count: 1 });
-        questions.answer(&a, id, Reply::Connections { count: 9 });
+        questions.answer(&NodeId::from("c".to_owned()), id, Reply::Connections { count: 9 }, true);
+        questions.answer(&a, id + 1, Reply::Connections { count: 9 }, true);
+        questions.answer(&a, id, Reply::Connections { count: 1 }, true);
+        questions.answer(&a, id, Reply::Connections { count: 9 }, true);
         assert!(answered.try_recv().is_err());
 
         // A newer link's end doesn't touch a question asked on the older one...
@@ -282,7 +295,7 @@ mod tests {
         assert_eq!(questions.close(id), [Reply::Connections { count: 1 }]);
         assert_eq!(questions.open_count(), 0);
         // An answer after the question closed is dropped...
-        questions.answer(&b, id, Reply::Connections { count: 2 });
+        questions.answer(&b, id, Reply::Connections { count: 2 }, true);
         assert_eq!(questions.open_count(), 0);
     }
 
@@ -297,5 +310,23 @@ mod tests {
             id,
         });
         assert_eq!(questions.open_count(), 0);
+    }
+
+    #[test]
+    fn an_answer_counts_only_once_its_last_part_comes() {
+        let questions = Questions::default();
+        let (a, b) = (NodeId::from("a".to_owned()), NodeId::from("b".to_owned()));
+        let (id, mut answered) = questions.open(HashMap::from([(a.clone(), 1), (b.clone(), 1)]));
+        let part = |name: &str| Reply::Facts {
+            channels: BTreeMap::from([(name.to_owned(), Facts::default())]),
+        };
+
+        questions.answer(&a, id, part("a1"), false);
+        questions.answer(&a, id, part("a2"), true);
+        // `b` sends a part and never ends its answer...
+        questions.answer(&b, id, part("b1"), false);
+        assert!(answered.try_recv().is_err());
+
+        assert_eq!(questions.close(id), [part("a1"), part("a2")]);
     }
 }

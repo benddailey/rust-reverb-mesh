@@ -114,8 +114,7 @@ pub(crate) struct MeshSettings {
     pub keys: Vec<MeshKey>,
     pub timing: Timing,
     pub queue_capacity: usize,
-    // Task 11 splits presence snapshots with it.
-    #[allow(dead_code)]
+    /// About how large a presence snapshot's or an answer's parts are.
     pub chunk_bytes: usize,
 }
 

@@ -227,7 +227,7 @@ impl Mesh {
             // Task 10 delivers frames to local subscribers and terminates users' connections.
             Envelope::Deliver { .. } | Envelope::Terminate { .. } => {}
             Envelope::Ask { id, question } => self.answer(from, id, &question),
-            Envelope::Answer { id, reply } => self.peers.answered(from, id, reply),
+            Envelope::Answer { id, reply, last } => self.peers.answered(from, id, reply, last),
             // Task 11 keeps other nodes' presence members, and their grace periods.
             Envelope::Joined { .. } | Envelope::Left { .. } | Envelope::Snapshot { .. } | Envelope::Bye => {}
             // The handshake's and settling's messages have no place on a settled link.
@@ -240,8 +240,8 @@ impl Mesh {
         }
     }
 
-    /// Answers `from`'s question `id` with this server's own facts, on the link it came by. A question about an app
-    /// this server doesn't serve goes unanswered.
+    /// Answers `from`'s question `id` with this server's own facts, on the link it came by, in parts of about
+    /// `chunk_bytes`. A question about an app this server doesn't serve goes unanswered.
     fn answer(&self, from: &NodeId, id: u64, question: &Question) {
         let (Question::Connections { app: app_id } | Question::Facts { app: app_id, .. }) = question;
         let Some(app) = self.apps.iter().find(|app| app.id() == app_id) else {
@@ -252,7 +252,9 @@ impl Mesh {
         };
 
         let reply = app.local_facts(question);
-        self.peers.send_to(from, &Envelope::Answer { id, reply });
+        for part in wire::answer_chunks(id, reply, self.settings.chunk_bytes) {
+            self.peers.send_to(from, &part);
+        }
     }
 
     fn ignore(&self, from: &NodeId, what: &str) {
