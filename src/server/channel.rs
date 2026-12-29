@@ -11,6 +11,10 @@ use serde_json::{Map, Value};
 
 use super::connection::Outbox;
 use super::frame::{self, Frame};
+// Mesh addition: other nodes' presence members.
+use super::presence::{self, RemoteMembers, member_key};
+use crate::mesh::NodeId;
+use crate::mesh::wire::Member;
 
 /// The next socket ID's sequence number, which keeps every ID the process hands out unique.
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -78,6 +82,8 @@ pub(super) struct Subscriber {
     pub(super) data: Map<String, Value>,
     /// The `user_id` in `data`, as [`user_key`] compares it.
     user: Option<String>,
+    /// Mesh addition: when the connection subscribed, in milliseconds since the UNIX epoch.
+    pub(super) joined: u64,
 }
 
 impl Subscriber {
@@ -86,6 +92,7 @@ impl Subscriber {
             outbox,
             data,
             user: None,
+            joined: presence::now_ms(),
         };
         subscriber.user = subscriber.user_id().map(user_key);
 
@@ -93,9 +100,8 @@ impl Subscriber {
     }
 
     pub(super) fn user_id(&self) -> Option<&Value> {
-        self.data
-            .get("user_id")
-            .filter(|id| !matches!(id, Value::Null | Value::Array(_) | Value::Object(_)))
+        // Mesh addition: other nodes' members' user IDs are read the same way...
+        presence::user_id(&self.data)
     }
 }
 
@@ -117,6 +123,37 @@ pub(super) struct Channel {
     members: IndexMap<String, Vec<SocketId>>,
     /// How many of a presence channel's subscribers have no user ID.
     anonymous: usize,
+    /// Mesh addition: a presence channel's members on other nodes.
+    remote: RemoteMembers,
+}
+
+/// Mesh addition: how a subscriber joined a channel. Only a presence channel's members join it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Joined {
+    /// The subscriber is their user's first connection on this node, or has no user ID.
+    pub here: bool,
+    /// No other node has the subscriber's user, so the user is new to the channel: the other
+    /// members are told.
+    pub cluster: bool,
+}
+
+/// Mesh addition: a presence member whose last connection on this node left.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Left {
+    pub user_id: Value,
+    /// No other node has the user, so the user has left the channel: the other members are told.
+    pub cluster: bool,
+}
+
+/// Mesh addition: how replacing a node's members changed a channel's members.
+// The mesh sends and receives other nodes' members in a later task.
+#[allow(dead_code)]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Changes {
+    /// The `channel_data` of each user new to the channel.
+    pub added: Vec<Map<String, Value>>,
+    /// The user ID of each user who left the channel.
+    pub removed: Vec<Value>,
 }
 
 impl Channel {
@@ -130,6 +167,7 @@ impl Channel {
             subscribers: IndexMap::new(),
             members: IndexMap::new(),
             anonymous: 0,
+            remote: RemoteMembers::default(),
         }
     }
 
@@ -147,9 +185,15 @@ impl Channel {
         self.subscribers.is_empty()
     }
 
+    /// Mesh addition: whether the channel has neither subscribers nor other nodes' members, so
+    /// it can be forgotten.
+    pub(super) fn is_vacant(&self) -> bool {
+        self.is_empty() && self.remote.is_empty()
+    }
+
     /// Adds `socket`'s subscription, replacing one it already has. Returns whether the
     /// subscriber joins a presence channel as a new member, which the other members are told.
-    pub(super) fn subscribe(&mut self, socket: SocketId, subscriber: Subscriber) -> bool {
+    pub(super) fn subscribe(&mut self, socket: SocketId, subscriber: Subscriber) -> Joined {
         self.unsubscribe(&socket);
         let joins = self.kind == Kind::Presence
             && match &subscriber.user {
@@ -163,14 +207,19 @@ impl Channel {
                     true
                 }
             };
+        // Mesh addition: a user another node has is already a member...
+        let elsewhere = subscriber.user.as_ref().is_some_and(|user| self.remote.has(user));
         self.subscribers.insert(socket, subscriber);
 
-        joins
+        Joined {
+            here: joins,
+            cluster: joins && !elsewhere,
+        }
     }
 
     /// Removes `socket`'s subscription. Returns the subscriber's user ID when it was a presence
     /// member's last connection, so the member has left.
-    pub(super) fn unsubscribe(&mut self, socket: &SocketId) -> Option<Value> {
+    pub(super) fn unsubscribe(&mut self, socket: &SocketId) -> Option<Left> {
         let subscriber = self.subscribers.swap_remove(socket)?;
         if self.kind != Kind::Presence {
             return None;
@@ -187,7 +236,76 @@ impl Channel {
         }
         self.members.shift_remove(user);
 
-        subscriber.user_id().cloned()
+        // Mesh addition: a user another node has is still a member...
+        Some(Left {
+            user_id: subscriber.user_id()?.clone(),
+            cluster: !self.remote.has(user),
+        })
+    }
+
+    /// Mesh addition: records that `node` has the presence member `member`. Returns whether the
+    /// user is new to the channel: not subscribed here, and on no other node.
+    // The mesh sends and receives other nodes' members in a later task.
+    #[allow(dead_code)]
+    pub(super) fn remote_join(&mut self, node: &NodeId, member: Member) -> bool {
+        if self.kind != Kind::Presence {
+            return false;
+        }
+        let local = member_key(&member).is_some_and(|user| self.members.contains_key(&user));
+
+        self.remote.join(node, member) && !local
+    }
+
+    /// Mesh addition: records that `node` no longer has the user `user_id`. Returns the user's ID
+    /// when the user has left the channel: not subscribed here, and on no other node.
+    // The mesh sends and receives other nodes' members in a later task.
+    #[allow(dead_code)]
+    pub(super) fn remote_leave(&mut self, node: &NodeId, user_id: &Value) -> Option<Value> {
+        let user = user_key(user_id);
+        let member = self.remote.leave(node, &user)?;
+        if self.members.contains_key(&user) {
+            return None;
+        }
+
+        presence::user_id(&member.data).cloned()
+    }
+
+    /// Mesh addition: replaces everything `node` has with `members`, which forgets the node when
+    /// `members` is empty. Returns the users new to the channel and the users who left it.
+    // The mesh sends and receives other nodes' members in a later task.
+    #[allow(dead_code)]
+    pub(super) fn remote_replace(&mut self, node: &NodeId, members: Vec<Member>) -> Changes {
+        if self.kind != Kind::Presence {
+            return Changes::default();
+        }
+        let (joined, left) = self.remote.replace(node, members);
+        let local = |member: &Member| member_key(member).is_some_and(|user| self.members.contains_key(&user));
+
+        Changes {
+            added: joined
+                .into_iter()
+                .filter(|member| !local(member))
+                .map(|member| member.data)
+                .collect(),
+            removed: left
+                .iter()
+                .filter(|member| !local(member))
+                .filter_map(|member| presence::user_id(&member.data).cloned())
+                .collect(),
+        }
+    }
+
+    /// Mesh addition: each member subscribed here, by their first connection's subscription,
+    /// which is what the other nodes are told.
+    // The mesh sends and receives other nodes' members in a later task.
+    #[allow(dead_code)]
+    pub(super) fn local_members(&self) -> Vec<Member> {
+        self.members()
+            .map(|(_, member)| Member {
+                data: member.data.clone(),
+                at: member.joined,
+            })
+            .collect()
     }
 
     /// Queues `frame` for each subscriber other than `except`, and returns how many it reached.
@@ -218,9 +336,39 @@ impl Channel {
             .map(|(user, sockets)| (user.as_str(), &self.subscribers[&sockets[0]]))
     }
 
+    /// Mesh addition: each member here or on another node, once, by the subscription that joined
+    /// the earliest (ties go to this node's, then to the lowest node ID). Members subscribed here
+    /// keep their order, and other nodes' are placed among them by when they joined.
+    fn listed(&self) -> Vec<(&str, &Map<String, Value>)> {
+        let mut elsewhere: Vec<_> = self
+            .remote
+            .users()
+            .filter(|(user, _, _)| !self.members.contains_key(*user))
+            .collect();
+        elsewhere.sort_by(|(_, a_node, a), (_, b_node, b)| (a.at, a_node).cmp(&(b.at, b_node)));
+        let mut elsewhere = elsewhere.into_iter().peekable();
+
+        let mut listed = Vec::with_capacity(self.members.len() + elsewhere.len());
+        for (user, subscriber) in self.members() {
+            let (at, data) = match self.remote.earliest(user) {
+                Some((_, member)) if member.at < subscriber.joined => (member.at, &member.data),
+                _ => (subscriber.joined, &subscriber.data),
+            };
+            while let Some((other, _, member)) = elsewhere.next_if(|(_, _, member)| member.at < at) {
+                listed.push((other, &member.data));
+            }
+            listed.push((user, data));
+        }
+        listed.extend(elsewhere.map(|(user, _, member)| (user, &member.data)));
+
+        listed
+    }
+
     pub(super) fn user_ids(&self) -> Vec<Value> {
-        self.members()
-            .filter_map(|(_, member)| member.user_id().cloned())
+        // Mesh addition: other nodes' members too...
+        self.listed()
+            .into_iter()
+            .filter_map(|(_, data)| presence::user_id(data).cloned())
             .collect()
     }
 
@@ -259,7 +407,8 @@ impl Channel {
             details.insert("occupied".into(), (!self.is_empty()).into());
         }
         if info.wants("user_count") && self.kind == Kind::Presence {
-            details.insert("user_count".into(), self.members.len().into());
+            // Mesh addition: other nodes' members too...
+            details.insert("user_count".into(), self.listed().len().into());
         }
         if info.wants("subscription_count") && self.kind != Kind::Presence {
             details.insert("subscription_count".into(), self.subscribers.len().into());
@@ -304,25 +453,20 @@ impl Serialize for UserInfo<'_> {
 
 impl<'a> Roster<'a> {
     fn of(channel: &'a Channel) -> Self {
+        // Mesh addition: other nodes' members too...
+        let mut members = channel.listed();
         // A subscriber without a user ID makes the member list unknowable, so it's empty...
-        let listed = if channel.anonymous > 0 {
-            0
-        } else {
-            channel.members.len()
-        };
-        let members = || channel.members().take(listed);
+        if channel.anonymous > 0 {
+            members.clear();
+        }
 
         Self {
             presence: Members {
-                count: listed,
-                ids: members().filter_map(|(_, member)| member.user_id()).collect(),
-                hash: members()
-                    .map(|(user, member)| {
-                        (
-                            user,
-                            UserInfo(member.data.get("user_info").filter(|info| !info.is_null())),
-                        )
-                    })
+                count: members.len(),
+                ids: members.iter().filter_map(|(_, data)| presence::user_id(data)).collect(),
+                hash: members
+                    .iter()
+                    .map(|&(user, data)| (user, UserInfo(data.get("user_info").filter(|info| !info.is_null()))))
                     .collect(),
             },
         }
@@ -365,13 +509,26 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::mesh::NodeId;
+    use crate::mesh::wire::Member;
 
     fn subscribe(channel: &mut Channel, socket: &str, data: Value) -> bool {
         let Value::Object(data) = data else {
             panic!("expected an object");
         };
 
-        channel.subscribe(SocketId(socket.into()), Subscriber::new(Outbox::new().0, data))
+        // Mesh addition: whether the other members are told...
+        channel
+            .subscribe(SocketId(socket.into()), Subscriber::new(Outbox::new().0, data))
+            .cluster
+    }
+
+    // Mesh addition: the member who left, when the other members are told.
+    fn unsubscribe(channel: &mut Channel, socket: &str) -> Option<Value> {
+        channel
+            .unsubscribe(&SocketId(socket.into()))
+            .filter(|left| left.cluster)
+            .map(|left| left.user_id)
     }
 
     fn subscription_data(channel: &Channel) -> Value {
@@ -434,13 +591,13 @@ mod tests {
             json!({ "user_id": "7", "user_info": { "tab": 2 } }),
         );
 
-        assert_eq!(channel.unsubscribe(&SocketId("1.1".into())), None);
+        assert_eq!(unsubscribe(&mut channel, "1.1"), None);
         assert_eq!(
             subscription_data(&channel),
             json!({ "presence": { "count": 2, "ids": ["7", 9], "hash": { "7": { "tab": 2 }, "9": {} } } })
         );
-        assert_eq!(channel.unsubscribe(&SocketId("3.3".into())), Some(json!("7")));
-        assert_eq!(channel.unsubscribe(&SocketId("3.3".into())), None);
+        assert_eq!(unsubscribe(&mut channel, "3.3"), Some(json!("7")));
+        assert_eq!(unsubscribe(&mut channel, "3.3"), None);
         assert_eq!(channel.user_ids(), [json!(9)]);
     }
 
@@ -459,6 +616,192 @@ mod tests {
         assert_eq!(
             subscription_data(&channel),
             json!({ "presence": { "count": 1, "ids": [7], "hash": { "7": {} } } })
+        );
+    }
+
+    // Mesh additions: other nodes' members.
+
+    fn n(i: u8) -> NodeId {
+        NodeId::from(format!("node-{i}"))
+    }
+
+    fn member(data: Value, at: u64) -> Member {
+        let Value::Object(data) = data else {
+            panic!("expected an object");
+        };
+
+        Member { data, at }
+    }
+
+    fn subscribe_at(channel: &mut Channel, socket: &str, data: Value, joined: u64) -> Joined {
+        let Value::Object(data) = data else {
+            panic!("expected an object");
+        };
+        let mut subscriber = Subscriber::new(Outbox::new().0, data);
+        subscriber.joined = joined;
+
+        channel.subscribe(SocketId(socket.into()), subscriber)
+    }
+
+    #[test]
+    fn a_user_on_two_nodes_is_listed_and_counted_once() {
+        let mut channel = Channel::new("presence-team.1");
+        subscribe_at(
+            &mut channel,
+            "1.1",
+            json!({ "user_id": 7, "user_info": { "tab": "local" } }),
+            20,
+        );
+
+        assert!(!channel.remote_join(
+            &n(1),
+            member(json!({ "user_id": 7, "user_info": { "tab": "remote" } }), 10)
+        ));
+
+        assert_eq!(
+            subscription_data(&channel),
+            json!({ "presence": { "count": 1, "ids": [7], "hash": { "7": { "tab": "remote" } } } })
+        );
+        let info = channel.info(&Info::parse("user_count"));
+        assert_eq!(Value::Object(info), json!({ "user_count": 1 }));
+    }
+
+    #[test]
+    fn member_added_only_when_new_to_the_cluster() {
+        let mut channel = Channel::new("presence-team.1");
+
+        assert!(channel.remote_join(&n(1), member(json!({ "user_id": 9 }), 10)));
+        assert!(!channel.remote_join(&n(2), member(json!({ "user_id": 9 }), 11)));
+        assert_eq!(
+            subscribe_at(&mut channel, "1.1", json!({ "user_id": 9 }), 12),
+            Joined {
+                here: true,
+                cluster: false
+            }
+        );
+        assert_eq!(channel.user_ids(), [json!(9)]);
+    }
+
+    #[test]
+    fn member_removed_only_when_gone_everywhere() {
+        let mut channel = Channel::new("presence-team.1");
+        channel.remote_join(&n(1), member(json!({ "user_id": 9 }), 10));
+        channel.remote_join(&n(2), member(json!({ "user_id": 9 }), 11));
+        subscribe_at(&mut channel, "1.1", json!({ "user_id": 9 }), 12);
+
+        assert!(matches!(
+            channel.unsubscribe(&SocketId("1.1".into())),
+            Some(Left { cluster: false, .. })
+        ));
+        assert_eq!(channel.remote_leave(&n(1), &json!(9)), None);
+        assert_eq!(channel.remote_leave(&n(2), &json!(9)), Some(json!(9)));
+        assert!(channel.user_ids().is_empty());
+    }
+
+    #[test]
+    fn a_snapshot_replaces_everything_held_for_its_node() {
+        let mut channel = Channel::new("presence-team.1");
+        channel.remote_join(&n(1), member(json!({ "user_id": 1 }), 10));
+        channel.remote_join(&n(1), member(json!({ "user_id": 2 }), 11));
+
+        let changes = channel.remote_replace(
+            &n(1),
+            vec![
+                member(json!({ "user_id": 2 }), 11),
+                member(json!({ "user_id": 3, "user_info": { "name": "Jess" } }), 12),
+            ],
+        );
+        let Value::Object(three) = json!({ "user_id": 3, "user_info": { "name": "Jess" } }) else {
+            unreachable!();
+        };
+        assert_eq!(changes.added, [three]);
+        assert_eq!(changes.removed, [json!(1)]);
+        assert_eq!(channel.user_ids(), [json!(2), json!(3)]);
+
+        let changes = channel.remote_replace(&n(1), vec![]);
+        assert!(changes.added.is_empty());
+        assert_eq!(changes.removed, [json!(2), json!(3)]);
+        assert!(channel.is_vacant());
+    }
+
+    #[test]
+    fn a_channel_with_only_remote_members_is_vacant_only_when_they_leave() {
+        let mut channel = Channel::new("presence-team.1");
+        subscribe_at(&mut channel, "1.1", json!({ "user_id": 7 }), 10);
+        channel.remote_join(&n(1), member(json!({ "user_id": 9 }), 11));
+
+        assert_eq!(
+            channel.unsubscribe(&SocketId("1.1".into())),
+            Some(Left {
+                user_id: json!(7),
+                cluster: true
+            })
+        );
+        assert!(channel.is_empty());
+        assert!(!channel.is_vacant());
+
+        channel.remote_leave(&n(1), &json!(9));
+        assert!(channel.is_vacant());
+    }
+
+    #[test]
+    fn local_members_are_each_user_by_their_first_connection() {
+        let mut channel = Channel::new("presence-team.1");
+        subscribe_at(
+            &mut channel,
+            "1.1",
+            json!({ "user_id": 7, "user_info": { "tab": 1 } }),
+            10,
+        );
+        subscribe_at(
+            &mut channel,
+            "2.2",
+            json!({ "user_id": "7", "user_info": { "tab": 2 } }),
+            11,
+        );
+        subscribe_at(&mut channel, "3.3", json!({ "user_id": 9 }), 12);
+        channel.remote_join(&n(1), member(json!({ "user_id": 5 }), 1));
+
+        assert_eq!(
+            channel.local_members(),
+            [
+                member(json!({ "user_id": 7, "user_info": { "tab": 1 } }), 10),
+                member(json!({ "user_id": 9 }), 12),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_roster_orders_users_by_when_they_joined() {
+        let mut channel = Channel::new("presence-team.1");
+        subscribe_at(&mut channel, "1.1", json!({ "user_id": 1 }), 10);
+        subscribe_at(&mut channel, "2.2", json!({ "user_id": 2 }), 30);
+        channel.remote_join(&n(2), member(json!({ "user_id": 5 }), 20));
+        channel.remote_join(&n(1), member(json!({ "user_id": 4 }), 20));
+        channel.remote_join(&n(1), member(json!({ "user_id": 3 }), 5));
+        channel.remote_join(&n(1), member(json!({ "user_id": 6 }), 30));
+
+        assert_eq!(
+            channel.user_ids(),
+            [json!(3), json!(1), json!(4), json!(5), json!(2), json!(6)]
+        );
+    }
+
+    #[test]
+    fn a_local_subscriber_without_a_user_id_still_empties_the_member_list() {
+        let mut channel = Channel::new("presence-team.1");
+        channel.remote_join(&n(1), member(json!({ "user_id": 9 }), 10));
+        assert_eq!(
+            subscribe_at(&mut channel, "1.1", json!({}), 11),
+            Joined {
+                here: true,
+                cluster: true
+            }
+        );
+
+        assert_eq!(
+            subscription_data(&channel),
+            json!({ "presence": { "count": 0, "ids": [], "hash": {} } })
         );
     }
 }

@@ -110,6 +110,15 @@ impl App {
         channel
     }
 
+    /// Mesh addition: runs `f` on the channel named `name`, if it exists, even with only other
+    /// nodes' members.
+    fn peek<R>(&self, name: &str, f: impl FnOnce(&mut Channel) -> R) -> Option<R> {
+        let channel = Arc::clone(self.channels.lock(name).get(name)?);
+        let mut channel = lock(&channel);
+
+        Some(f(&mut channel))
+    }
+
     /// Runs `f` on the channel named `name`, if it has subscribers.
     fn with<R>(&self, name: &str, f: impl FnOnce(&mut Channel) -> R) -> Option<R> {
         let channel = Arc::clone(self.channels.lock(name).get(name)?);
@@ -122,10 +131,13 @@ impl App {
     /// member's last connection leaves, and forgets the channel once it's empty.
     fn leave(&self, socket: &SocketId, name: &str, channel: &SharedChannel) {
         let mut locked = lock(channel);
-        if let Some(user_id) = locked.unsubscribe(socket) {
-            locked.broadcast(&frame::member_removed(name, &user_id), None);
+        // Mesh addition: unless another node has the member, and keep the channel while one has any...
+        if let Some(left) = locked.unsubscribe(socket)
+            && left.cluster
+        {
+            locked.broadcast(&frame::member_removed(name, &left.user_id), None);
         }
-        if !locked.is_empty() {
+        if !locked.is_vacant() {
             return;
         }
         drop(locked);
@@ -133,7 +145,7 @@ impl App {
         // Lock the shard first, as everything else does, then check the channel is still empty...
         // and wasn't already forgotten and replaced...
         let mut shard = self.channels.lock(name);
-        if shard.get(name).is_some_and(|current| Arc::ptr_eq(current, channel)) && lock(channel).is_empty() {
+        if shard.get(name).is_some_and(|current| Arc::ptr_eq(current, channel)) && lock(channel).is_vacant() {
             shard.remove(name);
         }
     }
@@ -191,8 +203,10 @@ impl App {
     }
 
     pub(super) fn channel_info(&self, name: &str, info: &Info) -> Value {
+        // Mesh addition: a presence channel with only other nodes' members still has users...
         let details = self
-            .with(name, |channel| channel.info(info))
+            .peek(name, |channel| is_listed(channel).then(|| channel.info(info)))
+            .flatten()
             .unwrap_or_else(|| vacant_info(info));
         Value::Object(details)
     }
@@ -213,10 +227,14 @@ impl App {
 
     /// The user IDs subscribed to a presence channel.
     pub(super) fn users(&self, channel: &str) -> Result<Vec<Value>, UsersError> {
-        self.with(channel, |channel| match channel.kind {
-            Kind::Presence => Ok(channel.user_ids()),
-            Kind::Public | Kind::Private => Err(UsersError::NotPresence),
+        // Mesh addition: a presence channel with only other nodes' members still has users...
+        self.peek(channel, |channel| {
+            is_listed(channel).then(|| match channel.kind {
+                Kind::Presence => Ok(channel.user_ids()),
+                Kind::Public | Kind::Private => Err(UsersError::NotPresence),
+            })
         })
+        .flatten()
         .unwrap_or(Err(UsersError::NotFound))
     }
 
@@ -228,6 +246,15 @@ impl App {
     /// Closes every connection subscribed as the user `user_id`.
     pub(super) fn terminate_user(&self, user_id: &str) {
         self.channels.for_each(|_, channel| lock(channel).close_user(user_id));
+    }
+}
+
+/// Mesh addition: whether the HTTP API describes `channel`: one with subscribers, or a presence
+/// channel with other nodes' members.
+fn is_listed(channel: &Channel) -> bool {
+    match channel.kind {
+        Kind::Presence => !channel.is_vacant(),
+        Kind::Public | Kind::Private => !channel.is_empty(),
     }
 }
 
@@ -310,7 +337,8 @@ impl Session {
         let subscriber = Subscriber::new(self.outbox.clone(), data);
         let user_id = subscriber.user_id().cloned();
         let channel = self.app.enter(&name, |channel| {
-            let joins = channel.subscribe(self.id.clone(), subscriber);
+            // Mesh addition: unless another node has the member...
+            let joins = channel.subscribe(self.id.clone(), subscriber).cluster;
             self.outbox
                 .send(frame::subscription_succeeded(&name, &channel.subscription_data()));
             if let Some(replay) = channel.replay(&name) {
@@ -495,5 +523,41 @@ mod tests {
         let received: Vec<Frame> = std::iter::from_fn(|| inbox.try_recv().ok()).collect();
         assert_eq!(received.len(), 3, "{received:?}");
         assert!(received[2].as_str().contains("OrderShipped"));
+    }
+
+    // Mesh additions: other nodes' members.
+
+    /// Joins `member` to the channel `name` as `node` has them, creating the channel.
+    fn remote_join(app: &App, name: &str, node: &str, member: serde_json::Value) -> bool {
+        let serde_json::Value::Object(data) = member else {
+            panic!("expected an object");
+        };
+        app.enter(name, |_| {});
+
+        app.peek(name, |channel| {
+            channel.remote_join(
+                &crate::mesh::NodeId::from(node.to_owned()),
+                crate::mesh::wire::Member { data, at: 1 },
+            )
+        })
+        .expect("the channel exists")
+    }
+
+    #[test]
+    fn remote_members_keep_a_channel_listed_for_users() {
+        let app = Arc::new(App::new(Settings::new("app", "key", "secret"), Log::default()));
+
+        assert!(remote_join(
+            &app,
+            "presence-x",
+            "node-1",
+            serde_json::json!({ "user_id": 9 })
+        ));
+
+        assert_eq!(app.users("presence-x"), Ok(vec![serde_json::json!(9)]));
+        assert_eq!(
+            app.channel_info("presence-x", &Info::parse("occupied,user_count")),
+            serde_json::json!({ "occupied": false, "user_count": 1 })
+        );
     }
 }

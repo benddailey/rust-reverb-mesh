@@ -12,6 +12,8 @@ mod commands;
 mod connection;
 mod frame;
 mod message;
+// Mesh addition: other nodes' presence members.
+mod presence;
 mod shards;
 #[cfg(test)]
 mod tests;

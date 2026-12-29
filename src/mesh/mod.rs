@@ -6,7 +6,7 @@ mod config;
 mod keys;
 // Later tasks send and receive the wire messages.
 #[allow(dead_code)]
-mod wire;
+pub(crate) mod wire;
 // Later tasks run links over peer sockets.
 #[allow(dead_code)]
 mod socket;
