@@ -7,6 +7,12 @@ mod keys;
 // Later tasks send and receive the wire messages.
 #[allow(dead_code)]
 mod wire;
+// Later tasks run links over peer sockets.
+#[allow(dead_code)]
+mod socket;
+// Later tasks authenticate links with the handshake.
+#[allow(dead_code)]
+mod handshake;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
