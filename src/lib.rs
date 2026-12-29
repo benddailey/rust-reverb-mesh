@@ -2,10 +2,9 @@
 //!
 //! [`register`] replaces the framework's `reverb:start` command with this crate's.
 
-// The forked server calls rustls's `builder()`, as upstream does; deprecated since the rustls this crate resolves.
-#![allow(deprecated)]
-
 mod mesh;
+// The forked server calls rustls's `builder()`, as upstream does; deprecated since the rustls this crate resolves.
+#[allow(deprecated)]
 mod server;
 
 pub use server::register;
