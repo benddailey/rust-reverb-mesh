@@ -42,6 +42,8 @@ struct Node {
     runtime: Option<Runtime>,
     stop: Option<oneshot::Sender<()>>,
     served: Option<oneshot::Receiver<std::io::Result<()>>>,
+    /// Keeps its connections to the server open between API requests.
+    http: reqwest::Client,
 }
 
 impl Cluster {
@@ -182,6 +184,7 @@ impl Node {
             runtime: Some(runtime),
             stop: Some(stop),
             served: Some(served),
+            http: reqwest::Client::new(),
         }
     }
 
@@ -224,7 +227,8 @@ impl Node {
         let (path, params) = path.split_once('?').unwrap_or((path, ""));
         let params = url::form_urlencoded::parse(params.as_bytes()).into_owned().collect();
         let query = signed_query_with(SECRET, method, path, params, &body, now.try_into().unwrap());
-        let response = reqwest::Client::new()
+        let response = self
+            .http
             .request(method.parse().unwrap(), format!("{}{path}", self.base))
             .query(&query)
             .header("content-type", "application/json")
@@ -453,8 +457,13 @@ fn fake_peer() -> Identity {
 
 /// Opens `/_mesh` on `node` as `me` and handshakes, up to reading `Settled`.
 async fn link_by_hand(node: &Node, me: &Identity) -> PeerSocket {
+    link_over(node, me, tokio::net::TcpStream::connect(node.address).await.unwrap()).await
+}
+
+/// Like [`link_by_hand`], over `stream`, a connection to `node`.
+async fn link_over(node: &Node, me: &Identity, stream: tokio::net::TcpStream) -> PeerSocket {
     let url = format!("ws://{}/_mesh", node.address);
-    let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let (socket, _) = tokio_tungstenite::client_async(url, stream).await.unwrap();
     let mut socket = PeerSocket::from_tungstenite(socket);
     dial(&mut socket, me, Timing::fast().handshake_timeout).await.unwrap();
     assert_eq!(socket.recv_envelope().await.unwrap(), Some(Envelope::Settled));
@@ -1007,4 +1016,256 @@ async fn a_large_answer_arrives_in_parts_and_keeps_the_link() {
         "{logged:?}"
     );
     assert_eq!(cluster.nodes[0].connected(), 1);
+}
+
+// Fan-out: events, whispers and terminations reach every server.
+
+/// The next message that isn't one of the server's own `pusher_internal:` messages, such as a presence member coming
+/// or going.
+async fn next_event(browser: &mut Browser) -> Value {
+    loop {
+        let message = browser.receive().await;
+        if !message["event"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("pusher_internal:")
+        {
+            return message;
+        }
+    }
+}
+
+/// Waits for the server to close `browser`'s connection, skipping whatever it sends first.
+async fn closes(browser: &mut Browser) {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match timeout_at(deadline, browser.socket.next()).await {
+            Err(_) => panic!("the connection is still open"),
+            Ok(None | Some(Err(_) | Ok(Message::Close(_)))) => return,
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn events_reach_subscribers_on_every_server_except_the_sender() {
+    let cluster = Cluster::start(3, |_, _, _| {}).await;
+    cluster.settled().await;
+    let mut browsers = Vec::new();
+    for node in &cluster.nodes {
+        let mut browser = node.browser().await;
+        browser.subscribe("orders", None).await;
+        browsers.push(browser);
+    }
+
+    let event = json!({ "name": "E", "channel": "orders", "data": "{}", "socket_id": browsers[1].id });
+    let (status, _) = cluster.nodes[1].api("POST", "/apps/app/events", Some(event)).await;
+
+    assert_eq!(status, StatusCode::OK);
+    for index in [0, 2] {
+        assert_eq!(
+            browsers[index].receive().await,
+            json!({ "event": "E", "channel": "orders", "data": {} })
+        );
+    }
+    browsers[1].receives_nothing().await;
+}
+
+#[tokio::test]
+async fn each_server_keeps_its_own_order_and_nothing_repeats() {
+    const EVENTS: usize = 200;
+    let cluster = Cluster::start(3, |_, _, _| {}).await;
+    cluster.settled().await;
+    let mut browser = cluster.nodes[2].browser().await;
+    browser.subscribe("orders", None).await;
+
+    for n in 0..EVENTS {
+        let event = json!({ "name": "E", "channel": "orders", "data": json!({ "n": n }).to_string() });
+        let (status, _) = cluster.nodes[0].api("POST", "/apps/app/events", Some(event)).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    for n in 0..EVENTS {
+        assert_eq!(browser.receive().await["data"], json!({ "n": n }));
+    }
+    browser.receives_nothing().await;
+}
+
+#[tokio::test]
+async fn whispers_cross_servers_with_the_senders_user_id() {
+    let cluster = Cluster::start(2, |_, _, _| {}).await;
+    cluster.settled().await;
+    let mut sender = cluster.nodes[0].browser().await;
+    sender.subscribe("presence-room", Some(json!({ "user_id": 1 }))).await;
+    let mut other = cluster.nodes[1].browser().await;
+    other.subscribe("presence-room", Some(json!({ "user_id": 2 }))).await;
+
+    sender
+        .send(json!({ "event": "client-typing", "channel": "presence-room", "data": { "name": "Taylor" } }))
+        .await;
+
+    assert_eq!(
+        next_event(&mut other).await,
+        json!({ "event": "client-typing", "channel": "presence-room", "data": { "name": "Taylor" }, "user_id": 1 })
+    );
+}
+
+#[tokio::test]
+async fn terminating_a_user_closes_their_connections_everywhere() {
+    let cluster = Cluster::start(3, |_, _, _| {}).await;
+    cluster.settled().await;
+    let mut tabs = Vec::new();
+    for index in [0, 2] {
+        let mut tab = cluster.nodes[index].browser().await;
+        tab.subscribe("presence-room", Some(json!({ "user_id": 5 }))).await;
+        tabs.push(tab);
+    }
+
+    let (status, _) = cluster.nodes[1]
+        .api("POST", "/apps/app/users/5/terminate_connections", Some(json!({})))
+        .await;
+
+    assert_eq!(status, StatusCode::OK);
+    for tab in &mut tabs {
+        closes(tab).await;
+    }
+}
+
+#[tokio::test]
+async fn a_delivery_for_an_app_this_server_does_not_serve_is_ignored() {
+    let mut cluster = Cluster::start(1, |_, _, _| {}).await;
+    let me = fake_peer();
+    let mut browser = cluster.nodes[0].browser().await;
+    browser.subscribe("orders", None).await;
+    let mut socket = link_by_hand(&cluster.nodes[0], &me).await;
+
+    let deliver = Envelope::Deliver {
+        app: "other".into(),
+        channel: "orders".into(),
+        frame: r#"{"event":"E","channel":"orders"}"#.into(),
+        except: None,
+        cache: false,
+        at: 1,
+    };
+    socket.send(&deliver).await.unwrap();
+
+    let ignored = cluster
+        .first_logged(&[0], |activity| match activity {
+            Activity::PeerIgnored { what, .. } => Some(what.clone()),
+            _ => None,
+        })
+        .await;
+    let (_, what) = ignored.expect("the delivery to be logged");
+    assert!(what.contains("`other`"), "{what}");
+    browser.receives_nothing().await;
+}
+
+#[tokio::test]
+async fn a_cache_channel_replays_the_newest_event_held_anywhere() {
+    let cluster = Cluster::start(3, |_, _, mesh| mesh.timing.ask_timeout = ASK_TIMEOUT).await;
+    cluster.settled().await;
+    let mut holder = cluster.nodes[0].browser().await;
+    let succeeded = holder.subscribe("cache-prices", None).await;
+    assert_eq!(succeeded["event"], "pusher_internal:subscription_succeeded");
+    // No server has an event for the channel yet...
+    assert_eq!(
+        holder.receive().await,
+        json!({ "event": "pusher:cache_miss", "channel": "cache-prices" })
+    );
+    let event = json!({ "name": "E1", "channel": "cache-prices", "data": "{\"price\":1}" });
+    let (status, _) = cluster.nodes[0].api("POST", "/apps/app/events", Some(event)).await;
+    assert_eq!(status, StatusCode::OK);
+    let e1 = json!({ "event": "E1", "channel": "cache-prices", "data": { "price": 1 } });
+    assert_eq!(holder.receive().await, e1);
+
+    let mut newcomer = cluster.nodes[1].browser().await;
+    let succeeded = newcomer.subscribe("cache-prices", None).await;
+    assert_eq!(succeeded["event"], "pusher_internal:subscription_succeeded");
+    assert_eq!(newcomer.receive().await, e1);
+
+    let mut missing = cluster.nodes[2].browser().await;
+    let started = Instant::now();
+    let succeeded = missing.subscribe("cache-other", None).await;
+    assert_eq!(succeeded["event"], "pusher_internal:subscription_succeeded");
+    assert_eq!(
+        missing.receive().await,
+        json!({ "event": "pusher:cache_miss", "channel": "cache-other" })
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed <= ASK_TIMEOUT + Duration::from_millis(200),
+        "missed after {elapsed:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stuck_peer_doesnt_slow_the_others() {
+    const EVENTS: usize = 2_000;
+    let mut cluster = Cluster::start(2, |index, _, mesh| {
+        if index == 0 {
+            mesh.queue_capacity = 64;
+        }
+    })
+    .await;
+    cluster.settled().await;
+    let me = fake_peer();
+    // A peer that keeps its link alive and never reads it, over a connection whose receive window is small, so the
+    // server's writes to it soon stop...
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let stream = socket.connect(cluster.nodes[0].address).await.unwrap();
+    let (mut sink, stream) = link_over(&cluster.nodes[0], &me, stream).await.split();
+    let pinging = tokio::spawn(async move {
+        loop {
+            if sink.send(Outgoing::Ping).await.is_err() {
+                return;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    });
+    cluster.until(|nodes| nodes[0].connected() == 2).await;
+    let mut browser = cluster.nodes[1].browser().await;
+    browser.subscribe("orders", None).await;
+
+    // Events large enough that the stuck peer's link fills its socket's buffers, then its queue, well before the last...
+    let data = json!({ "padding": "x".repeat(4000) }).to_string();
+    let receiving = tokio::spawn(async move {
+        for n in 0..EVENTS {
+            let event = browser.receive().await;
+            assert_eq!(event["data"]["n"], n, "out of order");
+        }
+        Instant::now()
+    });
+    let mut slowest = Duration::ZERO;
+    for n in 0..EVENTS {
+        let data = data.replacen('{', &format!("{{\"n\":{n},"), 1);
+        let event = json!({ "name": "E", "channel": "orders", "data": data });
+        let posted = Instant::now();
+        let (status, _) = cluster.nodes[0].api("POST", "/apps/app/events", Some(event)).await;
+        slowest = slowest.max(posted.elapsed());
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let published = Instant::now();
+
+    assert!(slowest <= Duration::from_millis(100), "a POST took {slowest:?}");
+    // Publishing 2,000 events one request at a time takes longer than 2 s on a busy machine; the other server keeps up
+    // with them, so its browser has them all within 2 s of the last...
+    let lag = receiving.await.unwrap().saturating_duration_since(published);
+    assert!(
+        lag <= Duration::from_secs(2),
+        "received {lag:?} after the last was published"
+    );
+    let overflowed = cluster
+        .first_logged(&[0], |activity| match activity {
+            Activity::PeerOverflow { node } => Some(node.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(overflowed.map(|(_, node)| node), Some(me.node));
+    pinging.abort();
+    drop(stream);
 }

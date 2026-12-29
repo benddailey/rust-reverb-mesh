@@ -15,13 +15,14 @@
 //! 4. the mesh's address directory (`mesh::dialer::Directory`), which the dialers hold while asking
 //!    whether a node is linked, and nothing holds while calling into an application or its channels,
 //! 5. the mesh's link table (`mesh::Peers`), which nothing holds while calling into an
-//!    application or its channels,
+//!    application or its channels; a channel sends its messages to peers with its lock held, so
+//!    each peer receives them in the order the channel's own subscribers do,
 //! 6. the mesh's open questions (`mesh::gather::Questions`), which nothing holds while taking any
 //!    other lock.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use serde_json::{Map, Value};
@@ -30,13 +31,14 @@ use super::channel::{Channel, Info, Kind, SocketId, Subscriber, vacant_info};
 use super::connection::Outbox;
 use super::frame::{self, Frame, PusherError};
 use super::message::{ClientEvent, Subscription};
+use super::presence::now_ms;
 use super::shards::Shards;
 use super::{Activity, Log};
 use crate::config::reverb::{App as Settings, ClientEvents};
 use crate::crypt::hmac;
 use crate::mesh::Peers;
 use crate::mesh::gather;
-use crate::mesh::wire::{Facts, Question, Reply};
+use crate::mesh::wire::{Envelope, Facts, Question, Reply};
 
 /// The longest channel name a connection may subscribe to.
 const MAX_CHANNEL_NAME: usize = 164;
@@ -208,14 +210,25 @@ impl App {
     pub(super) fn publish(&self, event: &str, data: &str, channels: &[String], except: Option<&str>) {
         // Cache channels replay the application's events, not the server's own...
         let remembered = !event.starts_with("pusher_internal:");
+        // Mesh addition: when this server took the event in, which its peers cache it with...
+        let at = now_ms();
         for name in channels {
             let frame = frame::event(event, data, name);
-            let Some(recipients) = self.with(name, |channel| {
+            let mut relayed = false;
+            let recipients = self.with(name, |channel| {
                 if remembered {
-                    channel.remember(&frame);
+                    channel.remember(&frame, at);
                 }
+                // Mesh addition: under the channel's lock, so peers receive its events in this server's order...
+                self.relay(name, &frame, except, remembered, at);
+                relayed = true;
                 channel.broadcast(&frame, except)
-            }) else {
+            });
+            // Mesh addition: other servers' subscribers receive it all the same...
+            if !relayed {
+                self.relay(name, &frame, except, remembered, at);
+            }
+            let Some(recipients) = recipients else {
                 continue;
             };
 
@@ -279,6 +292,82 @@ impl App {
     /// Closes every connection subscribed as the user `user_id`.
     pub(super) fn terminate_user(&self, user_id: &str) {
         self.channels.for_each(|_, channel| lock(channel).close_user(user_id));
+        // Mesh addition: and every other server's...
+        if let Some(peers) = &self.peers {
+            peers.send_all(&Envelope::Terminate {
+                app: self.settings.id.clone(),
+                user: user_id.to_owned(),
+            });
+        }
+    }
+}
+
+/// Mesh addition: what this server sends its peers, and does for them. A message from a peer reaches this server's own
+/// connections only, and is never sent on.
+impl App {
+    /// Sends `frame` to the subscribers of `channel` on every other server, except the connection `except`, and has
+    /// them cache it, with `at`, when `cache`.
+    fn relay(&self, channel: &str, frame: &Frame, except: Option<&str>, cache: bool, at: u64) {
+        if let Some(peers) = &self.peers {
+            peers.send_all(&Envelope::Deliver {
+                app: self.settings.id.clone(),
+                channel: channel.to_owned(),
+                frame: frame.as_str().to_owned(),
+                except: except.map(str::to_owned),
+                cache,
+                at,
+            });
+        }
+    }
+
+    /// Delivers a peer's `frame` to this server's subscribers of `channel`, except the connection `except`, and caches
+    /// it, with `at`, when `cache`.
+    pub(crate) fn deliver_relayed(&self, channel: &str, frame: Frame, except: Option<&str>, cache: bool, at: u64) {
+        self.with(channel, |channel| {
+            if cache {
+                channel.remember(&frame, at);
+            }
+            channel.broadcast(&frame, except);
+        });
+    }
+
+    /// Closes this server's connections subscribed as the user `user_id`, as a peer asked.
+    pub(crate) fn terminate_relayed(&self, user_id: &str) {
+        self.channels.for_each(|_, channel| lock(channel).close_user(user_id));
+    }
+
+    /// Whether this server has a settled link to another server.
+    fn has_peers(&self) -> bool {
+        self.peers.as_ref().is_some_and(|peers| peers.connected() > 0)
+    }
+
+    /// Asks the other servers for their last event on the cache channel `name`, and gives the newest to `channel`'s
+    /// waiting subscribers. No lock is held while waiting; a channel forgotten meanwhile has nobody waiting.
+    fn ask_cache(&self, name: String, channel: Weak<Mutex<Channel>>) {
+        let Some(peers) = self.peers.clone() else {
+            return;
+        };
+        let question = Question::Facts {
+            app: self.settings.id.clone(),
+            prefix: None,
+            channels: Some(vec![name.clone()]),
+            cache: true,
+        };
+        let ask_timeout = self.ask_timeout;
+        tokio::spawn(async move {
+            let replies = peers.ask(question, ask_timeout).await;
+            let newest = gather::merge_channels(
+                Reply::Facts {
+                    channels: BTreeMap::new(),
+                },
+                replies,
+            )
+            .remove(&name)
+            .and_then(|facts| facts.cache);
+            if let Some(channel) = channel.upgrade() {
+                lock(&channel).answer_cache(&name, newest);
+            }
+        });
     }
 }
 
@@ -547,18 +636,29 @@ impl Session {
         let member = (kind == Kind::Presence).then(|| frame::member_added(&name, &data));
         let subscriber = Subscriber::new(self.outbox.clone(), data);
         let user_id = subscriber.user_id().cloned();
+        let mut asks = false;
         let channel = self.app.enter(&name, |channel| {
             // Mesh addition: unless another node has the member...
             let joins = channel.subscribe(self.id.clone(), subscriber).cluster;
             self.outbox
                 .send(frame::subscription_succeeded(&name, &channel.subscription_data()));
-            if let Some(replay) = channel.replay(&name) {
-                self.outbox.send(replay);
+            // Mesh addition: a cache channel with no event here waits for the other servers' last event...
+            match channel.wait_for_cache(&self.id, || self.app.has_peers()) {
+                Some(first) => asks = first,
+                None => {
+                    if let Some(replay) = channel.replay(&name) {
+                        self.outbox.send(replay);
+                    }
+                }
             }
             if joins && let Some(member) = &member {
                 channel.broadcast(member, Some(self.id.as_str()));
             }
         });
+        // Mesh addition: asked with no lock held...
+        if asks {
+            self.app.ask_cache(name.clone(), Arc::downgrade(&channel));
+        }
 
         if self.channels.is_empty() {
             self.app.subscribed.fetch_add(1, Ordering::Relaxed);
@@ -614,15 +714,23 @@ impl Session {
         };
 
         let frame = frame::client_event(&message);
+        // Mesh addition: when this server took the event in, which its peers cache it with...
+        let at = now_ms();
         let relay = |channel: &mut Channel| {
-            channel.remember(&frame);
+            channel.remember(&frame, at);
+            // Mesh addition: under the channel's lock, so peers receive its events in this server's order...
+            self.app.relay(&name, &frame, Some(self.id.as_str()), true, at);
             channel.broadcast(&frame, Some(self.id.as_str()))
         };
         let recipients = match membership {
             Some(membership) => relay(&mut lock(&membership.channel)),
             None => match self.app.with(&name, relay) {
                 Some(recipients) => recipients,
-                None => return Ok(()),
+                None => {
+                    // Mesh addition: other servers' subscribers receive it all the same...
+                    self.app.relay(&name, &frame, Some(self.id.as_str()), true, at);
+                    return Ok(());
+                }
             },
         };
 
@@ -807,6 +915,22 @@ mod tests {
                 .cache
                 .is_some_and(|cached| cached.frame.contains("PriceChanged"))
         );
+    }
+
+    #[test]
+    fn a_relayed_event_is_cached_with_when_its_server_took_it_in() {
+        let app = Arc::new(App::new(Settings::new("app", "key", "secret"), Log::default()));
+        let (outbox, mut inbox) = Outbox::new();
+        let mut session = app.open(outbox).unwrap();
+        session.subscribe(subscription("cache-prices")).unwrap();
+
+        let frame: Frame = r#"{"event":"E","channel":"cache-prices"}"#.into();
+        app.deliver_relayed("cache-prices", frame.clone(), None, true, 42);
+
+        let received: Vec<Frame> = std::iter::from_fn(|| inbox.try_recv().ok()).collect();
+        assert_eq!(received.last(), Some(&frame));
+        let cached = app.peek("cache-prices", |channel| channel.facts(true).cache);
+        assert_eq!(cached.flatten().map(|cached| cached.at), Some(42));
     }
 
     #[test]

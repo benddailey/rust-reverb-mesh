@@ -224,8 +224,24 @@ impl Mesh {
     fn receive(&self, from: &NodeId, envelope: Envelope) {
         match envelope {
             Envelope::Unknown => self.ignore(from, "a message of an unknown type"),
-            // Task 10 delivers frames to local subscribers and terminates users' connections.
-            Envelope::Deliver { .. } | Envelope::Terminate { .. } => {}
+            // A peer's message reaches this server's own connections, and is never sent on...
+            Envelope::Deliver {
+                app,
+                channel,
+                frame,
+                except,
+                cache,
+                at,
+            } => {
+                if let Some(app) = self.served(from, &app, "a delivery") {
+                    app.deliver_relayed(&channel, frame.into(), except.as_deref(), cache, at);
+                }
+            }
+            Envelope::Terminate { app, user } => {
+                if let Some(app) = self.served(from, &app, "a termination") {
+                    app.terminate_relayed(&user);
+                }
+            }
             Envelope::Ask { id, question } => self.answer(from, id, &question),
             Envelope::Answer { id, reply, last } => self.peers.answered(from, id, reply, last),
             // Task 11 keeps other nodes' presence members, and their grace periods.
@@ -244,17 +260,27 @@ impl Mesh {
     /// `chunk_bytes`. A question about an app this server doesn't serve goes unanswered.
     fn answer(&self, from: &NodeId, id: u64, question: &Question) {
         let (Question::Connections { app: app_id } | Question::Facts { app: app_id, .. }) = question;
-        let Some(app) = self.apps.iter().find(|app| app.id() == app_id) else {
-            return self.ignore(
-                from,
-                &format!("a question about the app `{app_id}`, which this server doesn't serve"),
-            );
+        let Some(app) = self.served(from, app_id, "a question") else {
+            return;
         };
 
         let reply = app.local_facts(question);
         for part in wire::answer_chunks(id, reply, self.settings.chunk_bytes) {
             self.peers.send_to(from, &part);
         }
+    }
+
+    /// The app `app_id`, which `from`'s message, `what`, is about; one this server doesn't serve is logged and ignored.
+    fn served(&self, from: &NodeId, app_id: &str, what: &str) -> Option<&Arc<App>> {
+        let app = self.apps.iter().find(|app| app.id() == app_id);
+        if app.is_none() {
+            self.ignore(
+                from,
+                &format!("{what} about the app `{app_id}`, which this server doesn't serve"),
+            );
+        }
+
+        app
     }
 
     fn ignore(&self, from: &NodeId, what: &str) {

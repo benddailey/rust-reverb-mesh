@@ -72,6 +72,9 @@ enum Cache {
     /// The latest event, which new subscribers receive. Mesh addition: with when the server that accepted it took it
     /// in, in milliseconds since the UNIX epoch.
     Event(Frame, u64),
+    /// Mesh addition: no event here, and the other servers are being asked for theirs on behalf of these subscribers,
+    /// who receive the answer.
+    Asking(Vec<SocketId>),
 }
 
 /// A connection's subscription to a channel.
@@ -383,10 +386,12 @@ impl Channel {
         frame::json(&Roster::of(self))
     }
 
-    /// Remembers `frame` for later subscribers, if this is a cache channel.
-    pub(super) fn remember(&mut self, frame: &Frame) {
+    /// Remembers `frame` for later subscribers, if this is a cache channel. Mesh addition: with `at`, when the server
+    /// that accepted it took it in. Subscribers waiting on the other servers' answer have just received it, so they
+    /// wait no more.
+    pub(super) fn remember(&mut self, frame: &Frame, at: u64) {
         if !matches!(self.cache, Cache::Off) {
-            self.cache = Cache::Event(frame.clone(), presence::now_ms());
+            self.cache = Cache::Event(frame.clone(), at);
         }
     }
 
@@ -394,9 +399,55 @@ impl Channel {
     /// `None` for other channels.
     pub(super) fn replay(&self, name: &str) -> Option<Frame> {
         match &self.cache {
-            Cache::Off => None,
+            // Mesh addition: a subscriber waiting on the other servers receives their answer...
+            Cache::Off | Cache::Asking(_) => None,
             Cache::Empty => Some(frame::cache_miss(name)),
             Cache::Event(frame, _) => Some(frame.clone()),
+        }
+    }
+
+    /// Mesh addition: makes `socket`, which just subscribed, wait for the other servers' last event when this cache
+    /// channel has none here and is being asked for one already, or `ask()` says to ask. Returns `None` when the
+    /// subscriber doesn't wait, so it gets [`Channel::replay`]; otherwise whether the question is to be asked.
+    pub(super) fn wait_for_cache(&mut self, socket: &SocketId, ask: impl FnOnce() -> bool) -> Option<bool> {
+        match &mut self.cache {
+            Cache::Asking(waiting) => {
+                if !waiting.contains(socket) {
+                    waiting.push(socket.clone());
+                }
+                Some(false)
+            }
+            Cache::Empty if ask() => {
+                self.cache = Cache::Asking(vec![socket.clone()]);
+                Some(true)
+            }
+            Cache::Off | Cache::Empty | Cache::Event(..) => None,
+        }
+    }
+
+    /// Mesh addition: takes the other servers' answer, `cached`, the newest event they hold, and sends it, or a
+    /// `pusher:cache_miss` without one, to the subscribers still waiting. An event that arrived here while asking has
+    /// reached them already and stays the channel's latest.
+    pub(super) fn answer_cache(&mut self, name: &str, cached: Option<Cached>) {
+        let Cache::Asking(waiting) = &mut self.cache else {
+            return;
+        };
+        let waiting = std::mem::take(waiting);
+        let replay = match cached {
+            Some(Cached { frame, at }) => {
+                let frame = Frame::from(frame);
+                self.cache = Cache::Event(frame.clone(), at);
+                frame
+            }
+            None => {
+                self.cache = Cache::Empty;
+                frame::cache_miss(name)
+            }
+        };
+        for socket in waiting {
+            if let Some(subscriber) = self.subscribers.get(&socket) {
+                subscriber.outbox.send(replay.clone());
+            }
         }
     }
 
@@ -439,7 +490,7 @@ impl Channel {
                     frame: frame.as_str().to_owned(),
                     at: *at,
                 }),
-                Cache::Off | Cache::Empty | Cache::Event(..) => None,
+                Cache::Off | Cache::Empty | Cache::Event(..) | Cache::Asking(_) => None,
             },
         }
     }
@@ -806,6 +857,77 @@ mod tests {
             channel.user_ids(),
             [json!(3), json!(1), json!(4), json!(5), json!(2), json!(6)]
         );
+    }
+
+    // Mesh additions: cache channels ask the other servers.
+
+    /// Subscribes `socket` to `channel` and has it wait for the other servers' answer; returns its messages' receiver.
+    fn waiting(channel: &mut Channel, socket: &str) -> (Option<bool>, tokio::sync::mpsc::Receiver<Frame>) {
+        let (outbox, inbox) = Outbox::new();
+        let socket = SocketId(socket.into());
+        channel.subscribe(socket.clone(), Subscriber::new(outbox, Map::new()));
+
+        (channel.wait_for_cache(&socket, || true), inbox)
+    }
+
+    fn received(inbox: &mut tokio::sync::mpsc::Receiver<Frame>) -> Vec<String> {
+        std::iter::from_fn(|| inbox.try_recv().ok())
+            .map(|frame| frame.as_str().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn subscribers_waiting_on_the_other_servers_receive_the_newest_answer() {
+        let mut channel = Channel::new("cache-prices");
+        let (first, mut first_inbox) = waiting(&mut channel, "1.1");
+        let (second, mut second_inbox) = waiting(&mut channel, "2.2");
+        assert_eq!((first, second), (Some(true), Some(false)));
+
+        let frame = r#"{"event":"E","channel":"cache-prices"}"#;
+        channel.answer_cache(
+            "cache-prices",
+            Some(Cached {
+                frame: frame.into(),
+                at: 7,
+            }),
+        );
+
+        assert_eq!(received(&mut first_inbox), [frame]);
+        assert_eq!(received(&mut second_inbox), [frame]);
+        assert_eq!(channel.facts(true).cache.map(|cached| cached.at), Some(7));
+    }
+
+    #[test]
+    fn an_event_that_arrives_while_asking_beats_the_answer() {
+        let mut channel = Channel::new("cache-prices");
+        let (_, mut inbox) = waiting(&mut channel, "1.1");
+        let live: Frame = r#"{"event":"Live","channel":"cache-prices"}"#.into();
+        channel.remember(&live, 5);
+
+        channel.answer_cache(
+            "cache-prices",
+            Some(Cached {
+                frame: r#"{"event":"Answer","channel":"cache-prices"}"#.into(),
+                at: 9,
+            }),
+        );
+
+        assert!(received(&mut inbox).is_empty());
+        assert_eq!(channel.replay("cache-prices"), Some(live));
+    }
+
+    #[test]
+    fn no_answer_is_a_cache_miss() {
+        let mut channel = Channel::new("cache-prices");
+        let (_, mut inbox) = waiting(&mut channel, "1.1");
+
+        channel.answer_cache("cache-prices", None);
+
+        assert_eq!(
+            received(&mut inbox),
+            [r#"{"event":"pusher:cache_miss","channel":"cache-prices"}"#]
+        );
+        assert_eq!(channel.wait_for_cache(&SocketId("2.2".into()), || false), None);
     }
 
     #[test]

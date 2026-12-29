@@ -120,8 +120,6 @@ impl Peers {
     }
 
     /// Queues `envelope` on every settled link. A link whose queue is full closes, so no peer can stall the sender.
-    // Task 10 publishes through it.
-    #[allow(dead_code)]
     pub(crate) fn send_all(&self, envelope: &Envelope) {
         let text = wire::encode(envelope);
         for (node, state) in self.nodes().iter() {
