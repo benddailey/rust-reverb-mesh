@@ -107,6 +107,8 @@ pub(crate) enum PusherError {
     ClientEventsDisabled,
     /// The connection sent more messages than its rate limit allows.
     RateLimited,
+    /// Mesh addition: the server is stopping cleanly, so the connection should reconnect at once, to another server.
+    Restarting,
 }
 
 impl PusherError {
@@ -115,7 +117,7 @@ impl PusherError {
             Self::UnknownApplication => 4001,
             Self::OverConnectionQuota => 4004,
             Self::Unauthorized | Self::OriginNotAllowed | Self::NotAMember => 4009,
-            Self::InvalidMessage => 4200,
+            Self::InvalidMessage | Self::Restarting => 4200,
             Self::PongNotReceived => 4201,
             Self::ClientEventsDisabled | Self::RateLimited => 4301,
         }
@@ -132,6 +134,7 @@ impl PusherError {
             Self::PongNotReceived => "Pong reply not received in time",
             Self::ClientEventsDisabled => "The app does not have client messaging enabled.",
             Self::RateLimited => "Rate limit exceeded",
+            Self::Restarting => "Server is restarting; reconnect",
         }
     }
 
@@ -164,6 +167,15 @@ mod tests {
         assert_eq!(
             event("OrderShipped", r#"{"id":1}"#, "orders").as_str(),
             r#"{"event":"OrderShipped","data":"{\"id\":1}","channel":"orders"}"#
+        );
+    }
+
+    // Mesh addition...
+    #[test]
+    fn restarting_tells_clients_to_reconnect_at_once() {
+        assert_eq!(
+            PusherError::Restarting.frame().as_str(),
+            r#"{"event":"pusher:error","data":"{\"code\":4200,\"message\":\"Server is restarting; reconnect\"}"}"#
         );
     }
 }

@@ -1565,3 +1565,118 @@ async fn a_server_that_says_bye_keeps_its_members_until_the_bye_grace() {
     );
     observer.receives_nothing().await;
 }
+
+// Shutdown: a server that stops cleanly, as a rolling restart stops each in turn.
+
+/// Waits for the server to tell `browser` to reconnect, then to close its connection.
+async fn told_to_reconnect(browser: &mut Browser) {
+    loop {
+        let message = browser.receive().await;
+        if message["event"] == "pusher:error" {
+            assert_eq!(message["data"]["code"], 4200, "{message}");
+            break;
+        }
+    }
+    closes(browser).await;
+}
+
+#[tokio::test]
+async fn a_cleanly_stopped_servers_users_dont_flicker() {
+    let mut cluster = Cluster::start(3, |_, _, _| {}).await;
+    cluster.settled().await;
+    let timing = Timing::fast();
+    let mut observer = join(&cluster.nodes[0], json!({ "user_id": 100 })).await;
+    let mut member = join(&cluster.nodes[1], json!({ "user_id": 7 })).await;
+    assert_eq!(member_change(&mut observer).await, ("added", json!(7)));
+
+    let stopped = Instant::now();
+    let (stopping, others) = cluster.nodes.split_at_mut(2);
+    let survivor = &others[0];
+    // The browser reconnects at once, through the load balancer, to another server...
+    let ((), rejoined) = tokio::join!(stopping[1].stop(), async {
+        told_to_reconnect(&mut member).await;
+        join(survivor, json!({ "user_id": 7 })).await
+    });
+
+    let quiet = timeout_at(
+        stopped + timing.bye_grace + Duration::from_millis(500),
+        member_change(&mut observer),
+    )
+    .await;
+    assert!(quiet.is_err(), "a member changed: {quiet:?}");
+    users_become(&cluster.nodes[0], &["100", "7"]).await;
+    drop(rejoined);
+}
+
+#[tokio::test]
+async fn a_cleanly_stopped_servers_users_who_dont_return_leave_after_the_bye_grace() {
+    let mut cluster = Cluster::start(2, |_, _, _| {}).await;
+    cluster.settled().await;
+    let timing = Timing::fast();
+    let mut observer = join(&cluster.nodes[0], json!({ "user_id": 100 })).await;
+    let _member = join(&cluster.nodes[1], json!({ "user_id": 8 })).await;
+    assert_eq!(member_change(&mut observer).await, ("added", json!(8)));
+
+    let stopped = Instant::now();
+    cluster.nodes[1].stop().await;
+    let change = member_change(&mut observer).await;
+    let elapsed = stopped.elapsed();
+
+    assert_eq!(change, ("removed", json!(8)));
+    assert!(
+        elapsed >= timing.bye_grace - Duration::from_millis(100)
+            && elapsed <= timing.bye_grace + Duration::from_millis(500),
+        "removed {elapsed:?} after the stop"
+    );
+    observer.receives_nothing().await;
+}
+
+#[tokio::test]
+async fn ready_turns_503_when_stopping() {
+    let mut cluster = Cluster::start(2, |_, _, _| {}).await;
+    cluster.settled().await;
+    // A peer that falls silent as the server stops, so that its link takes the liveness timeout to close and the
+    // server drains for that long...
+    let (mut sink, stream) = link_by_hand(&cluster.nodes[1], &fake_peer()).await.split();
+    let pinging = tokio::spawn(async move {
+        loop {
+            if sink.send(Outgoing::Ping).await.is_err() {
+                return;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let deadline = Instant::now() + PATIENCE;
+    while cluster.nodes[1].get("/ready").await != StatusCode::OK {
+        assert!(Instant::now() < deadline, "node 1 never became ready");
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    let address = cluster.nodes[1].address;
+    pinging.abort();
+    let ((), (unavailable, refused)) = tokio::join!(cluster.nodes[1].stop(), async move {
+        let (mut unavailable, mut refused) = (0, 0);
+        // Until the server stops listening...
+        while let Ok(response) = reqwest::get(format!("http://{address}/ready")).await {
+            if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                unavailable += 1;
+                match tokio_tungstenite::connect_async(format!("ws://{address}/app/key?protocol=7")).await {
+                    Err(tokio_tungstenite::tungstenite::Error::Http(response))
+                        if response.status() == StatusCode::SERVICE_UNAVAILABLE =>
+                    {
+                        refused += 1;
+                    }
+                    Ok(_) => panic!("a browser connected to a draining server"),
+                    // The server stopped listening meanwhile...
+                    Err(_) => {}
+                }
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        (unavailable, refused)
+    });
+
+    assert!(unavailable >= 1, "/ready never answered 503 while stopping");
+    assert!(refused >= 1, "no upgrade was refused while stopping");
+    drop(stream);
+}

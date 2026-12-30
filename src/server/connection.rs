@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse as _, Response};
 use futures_util::{FutureExt as _, SinkExt as _};
 use tokio::sync::{Notify, Semaphore, SemaphorePermit, mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout};
@@ -15,7 +15,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 use super::app::{App, Session};
 use super::frame::{self, Frame, PusherError};
 use super::message::Message;
-use super::{Activity, Shared};
+use super::{Activity, Readiness, Shared};
 use crate::config::reverb::RateLimit;
 
 /// How many messages may wait for a connection before the server closes it as too slow.
@@ -42,6 +42,10 @@ pub(super) async fn upgrade(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    // Mesh addition: a server that is stopping takes no new connections; the load balancer sends them elsewhere...
+    if *shared.readiness.borrow() == Readiness::Draining {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let app = shared.app_by_key(&key);
     let origin = headers
         .get(axum::http::header::ORIGIN)
@@ -167,6 +171,8 @@ enum Closing {
     Gone,
     /// The server is closing the connection.
     Server,
+    /// Mesh addition: the server is stopping, and tells the browser to reconnect at once, to another server.
+    Shutdown,
 }
 
 impl Connection {
@@ -194,7 +200,11 @@ impl Connection {
             session,
         };
 
-        connection.run(inbox, &closer, shutdown).await;
+        // Mesh addition: the server waits for every connection to let go of `shutdown`, so it is held until the
+        // connection's session has gone and the members it held have left...
+        connection.run(inbox, &closer, shutdown.clone()).await;
+        drop(connection);
+        drop(shutdown);
     }
 
     async fn run(&mut self, mut inbox: mpsc::Receiver<Frame>, closer: &Notify, mut shutdown: watch::Receiver<bool>) {
@@ -208,7 +218,7 @@ impl Connection {
 
         let closing = loop {
             tokio::select! {
-                () = &mut stopped => break Closing::Server,
+                () = &mut stopped => break Closing::Shutdown,
                 () = &mut closed => break Closing::Server,
                 Some(frame) = inbox.recv() => {
                     if !self.deliver(frame, &mut inbox).await {
@@ -235,12 +245,18 @@ impl Connection {
             }
         };
 
-        if let Closing::Server = closing {
+        if let Closing::Server | Closing::Shutdown = closing {
             // Send what's already queued, such as an error that explains the close...
             while let Ok(frame) = inbox.try_recv() {
                 if !self.deliver(frame, &mut inbox).await {
                     return;
                 }
+            }
+            // Mesh addition: `pusher-js` reconnects at once after a 4200-range code, rather than after a backoff...
+            if let Closing::Shutdown = closing
+                && !self.write(WsMessage::Text(PusherError::Restarting.frame())).await
+            {
+                return;
             }
             self.write(WsMessage::Close(None)).await;
         }

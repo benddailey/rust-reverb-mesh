@@ -9,6 +9,11 @@
 //! Presence: each side queues a snapshot of its presence members on a link as it settles, then sends deltas. A
 //! link's end starts the crash grace, and `Bye` the shorter bye grace; at the end of either, unless the node has
 //! settled a link again, its members are forgotten.
+//!
+//! Shutdown: a stopping server says `Bye` on every link and settles no more links, then, once its connections have
+//! closed and their members' `Left` deltas are queued, lets each link write its queue and close. Its peers settle no
+//! new link with it either, until its bye grace ends: a dial it began before it stopped may still finish its
+//! handshake, and the link would end the grace.
 
 pub(crate) mod config;
 mod dialer;
@@ -29,11 +34,13 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, State};
-use axum::response::Response;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse as _, Response};
 use axum::routing::get;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
+use tokio::time::{Instant, timeout_at};
 
 use self::config::{MeshSettings, PeerEntry};
 use self::handshake::{Identity, Refusal};
@@ -105,6 +112,8 @@ pub(crate) struct Mesh {
     /// What DNS and the handshakes say of the listed addresses.
     directory: Mutex<dialer::Directory>,
     dialers: Mutex<Vec<AbortHandle>>,
+    /// Each link holds a receiver while it runs, so [`Mesh::close`] can wait for them all to end.
+    running: watch::Sender<()>,
     /// Held while applying what a peer says of its presence members, or forgetting them, so a grace that ends and a
     /// link that settles again apply in order. See the lock order in `server::app`.
     applying: Mutex<Snapshots>,
@@ -160,6 +169,7 @@ impl Mesh {
                 log,
                 directory,
                 dialers: Mutex::new(Vec::new()),
+                running: watch::Sender::new(()),
                 applying: Mutex::default(),
                 #[cfg(test)]
                 myself_handshakes,
@@ -187,12 +197,24 @@ impl Mesh {
         dialers.push(tokio::spawn(dialer::resolve(Arc::clone(self), Arc::clone(readiness))).abort_handle());
     }
 
-    /// Stops dialing and closes every link.
-    pub(crate) fn stop(&self) {
+    /// Begins a clean shutdown: stops dialing, settles no more links, and queues `Bye` on every link, so that peers
+    /// keep this server's members only for the bye grace, long enough for its clients to reconnect elsewhere.
+    pub(crate) fn bye(&self) {
         for dialer in lock(&self.dialers).drain(..) {
             dialer.abort();
         }
-        self.peers.stop();
+        self.peers.say_bye();
+    }
+
+    /// Lets every link write what is queued on it and close, waiting up to `within` for them to end; links still open
+    /// then are closed at once.
+    pub(crate) async fn close(&self, within: Duration) {
+        let deadline = Instant::now() + within;
+        let closers = self.peers.finish();
+        let _ = timeout_at(deadline, self.running.closed()).await;
+        for closer in closers {
+            closer.close("shutting down");
+        }
     }
 
     /// Links with the peer that dialed `/_mesh` from `from`, if it passes the handshake, listed or not.
@@ -391,6 +413,10 @@ async fn upgrade(
     ConnectInfo(from): ConnectInfo<SocketAddr>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    // A server shutting down links with no one: the link would end the bye grace it started on the peer...
+    if mesh.peers.is_stopped() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let size = mesh.max_message_size;
     upgrade
         .max_message_size(size)

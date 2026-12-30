@@ -705,3 +705,46 @@ async fn middleware_reads_the_clients_address() {
         "{established}"
     );
 }
+
+// Mesh addition: a clean stop, as a rolling restart makes.
+#[tokio::test]
+async fn stopping_tells_browsers_to_reconnect_at_once() {
+    let settings = Reverb {
+        apps: vec![Settings::new("app", "key", SECRET)],
+        ..Reverb::default()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(async move {
+        let stop = async {
+            let _ = stopped.await;
+        };
+        super::serve(listener, &settings, &Front::default(), None, Log::default(), None, stop).await
+    });
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/app/key?protocol=7"))
+        .await
+        .unwrap();
+    let mut browser = Browser {
+        socket,
+        id: String::new(),
+    };
+    assert_eq!(browser.receive().await["event"], "pusher:connection_established");
+
+    stop.send(()).unwrap();
+
+    assert_eq!(
+        browser.receive().await,
+        json!({ "event": "pusher:error", "data": { "code": 4200, "message": "Server is restarting; reconnect" } })
+    );
+    let closed = tokio::time::timeout(Duration::from_secs(5), browser.socket.next()).await;
+    assert!(
+        matches!(closed, Ok(Some(Ok(WsMessage::Close(_))))),
+        "expected a close frame, got {closed:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), served)
+        .await
+        .expect("the server to stop")
+        .unwrap()
+        .unwrap();
+}

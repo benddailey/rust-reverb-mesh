@@ -70,9 +70,10 @@ impl Link {
 enum NodeState {
     Linked(Link),
     /// The settled link `link` ended without a new one: the node's presence members go once its grace ends, unless a
-    /// link settles first.
+    /// link settles first, which a node that said `Bye` on it never does.
     Lost {
         link: u64,
+        bye: bool,
     },
 }
 
@@ -80,6 +81,14 @@ impl NodeState {
     /// The node's settled link, unless it is closing.
     fn open_link(&self) -> Option<&Link> {
         self.link().filter(|link| link.is_open())
+    }
+
+    /// Whether the node said `Bye` on its last link, open, closing or ended.
+    fn said_bye(&self) -> bool {
+        match self {
+            NodeState::Linked(link) => link.bye,
+            NodeState::Lost { bye, .. } => *bye,
+        }
     }
 
     /// The node's settled link, open or closing.
@@ -132,6 +141,9 @@ pub(super) enum Unsettled {
     /// The arbiter settled a later link to this node already; this one is gone on its side.
     Stale,
     Stopped,
+    /// The node said `Bye` and is shutting down; a restart brings a new node ID. A link from it now is one it began
+    /// before it stopped, and settling it would end the node's bye grace.
+    SaidBye,
     /// A test keeps this node from linking with the other.
     #[cfg(test)]
     Held,
@@ -246,7 +258,7 @@ impl Peers {
     /// Settles a new link to `node`, then queues `snapshot` on it. As the arbiter, only when there's no settled link
     /// to it, and with `Settled` queued first; otherwise the arbiter has settled this link, so it replaces any link the
     /// arbiter settled before it, and is refused when the arbiter has settled a later one. A grace the node was in
-    /// ends: the link's snapshot replaces its members.
+    /// ends: the link's snapshot replaces its members. A node that said `Bye` settles no link until its bye grace ends.
     pub(super) fn settle(
         &self,
         node: &NodeId,
@@ -261,6 +273,9 @@ impl Peers {
         #[cfg(test)]
         if lock(&self.0.held).contains(node) {
             return Err(Unsettled::Held);
+        }
+        if nodes.get(node).is_some_and(NodeState::said_bye) {
+            return Err(Unsettled::SaidBye);
         }
         let existing = nodes.get(node).and_then(NodeState::link);
         let id = self.0.next_link.fetch_add(1, Ordering::Relaxed);
@@ -310,9 +325,9 @@ impl Peers {
         let mut nodes = self.nodes();
         let crashed = match nodes.get(node) {
             Some(NodeState::Linked(link)) if link.id == id => {
-                let crashed = !link.bye;
-                nodes.insert(node.clone(), NodeState::Lost { link: id });
-                crashed
+                let bye = link.bye;
+                nodes.insert(node.clone(), NodeState::Lost { link: id, bye });
+                !bye
             }
             _ => false,
         };
@@ -339,7 +354,7 @@ impl Peers {
     pub(super) fn expire(&self, node: &NodeId, id: u64) -> bool {
         let mut nodes = self.nodes();
         let expired = match nodes.get(node) {
-            Some(NodeState::Lost { link }) => *link == id,
+            Some(NodeState::Lost { link, .. }) => *link == id,
             Some(NodeState::Linked(link)) if link.id == id && link.bye => {
                 link.closer.close("said bye");
                 true
@@ -386,15 +401,34 @@ impl Peers {
         }
     }
 
-    /// Closes every link, and settles no more.
-    pub(super) fn stop(&self) {
+    /// Queues `Bye` on every open link, and settles no more links: a link settling after `Bye` would end this node's
+    /// bye grace on the other side, and start its crash grace when the link closes.
+    pub(super) fn say_bye(&self) {
         let nodes = self.nodes();
         self.0.stopped.store(true, Ordering::Relaxed);
-        for state in nodes.values() {
+        let bye = wire::encode(&Envelope::Bye);
+        for (node, state) in nodes.iter() {
             if let Some(link) = state.open_link() {
-                link.closer.close("shutting down");
+                self.offer(node, link, &bye);
             }
         }
+    }
+
+    /// Whether this node has said `Bye`, and settles no more links.
+    pub(super) fn is_stopped(&self) -> bool {
+        self.0.stopped.load(Ordering::Relaxed)
+    }
+
+    /// Forgets every link and settles no more. Each link's writer sends what is queued on it, then closes the link;
+    /// the returned closers end the links that don't close in time.
+    pub(super) fn finish(&self) -> Vec<Closer> {
+        let mut nodes = self.nodes();
+        self.0.stopped.store(true, Ordering::Relaxed);
+        // Dropping a link's queue lets its writer finish...
+        nodes
+            .drain()
+            .filter_map(|(_, state)| state.link().map(|link| link.closer.clone()))
+            .collect()
     }
 }
 
@@ -476,7 +510,7 @@ mod tests {
         );
         assert_eq!(peers.connected(), 0);
 
-        peers.stop();
+        peers.say_bye();
         assert!(matches!(
             peers.settle(&node, Side::Arbiter, 8, Vec::new()),
             Err(Unsettled::Stopped)
@@ -645,5 +679,34 @@ mod tests {
         assert_eq!(second.closer.closed().await, "said bye");
         assert!(!peers.remove(&node, second.id));
         assert!(!peers.expire(&node, second.id));
+    }
+
+    #[tokio::test]
+    async fn a_node_that_said_bye_settles_no_new_link_until_its_bye_grace_ends() {
+        let peers = Peers::new(Log::default());
+        let node = NodeId::random();
+        let Ok(link) = peers.settle(&node, Side::Arbiter, 8, Vec::new()) else {
+            panic!("the link settles");
+        };
+        assert!(peers.bye(&node, link.id));
+
+        // A dial the node began before it stopped, whose handshake ends as its link closes or after...
+        link.closer.close("closed by peer");
+        assert!(matches!(
+            peers.settle(&node, Side::Arbiter, 8, Vec::new()),
+            Err(Unsettled::SaidBye)
+        ));
+        assert!(
+            !peers.remove(&node, link.id),
+            "a link that said bye starts no crash grace"
+        );
+        assert!(matches!(
+            peers.settle(&node, Side::Arbiter, 8, Vec::new()),
+            Err(Unsettled::SaidBye)
+        ));
+
+        // Once the bye grace has ended, its members are gone, and a link may settle...
+        assert!(peers.expire(&node, link.id));
+        assert!(peers.settle(&node, Side::Arbiter, 8, Vec::new()).is_ok());
     }
 }

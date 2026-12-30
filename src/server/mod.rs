@@ -55,7 +55,7 @@ struct Shared {
     apps: Vec<Arc<App>>,
     /// Mesh addition: this server's links to its peers, when scaling is on.
     mesh: Option<Arc<Mesh>>,
-    /// Mesh addition: whether `/ready` answers 200. Task 12 sends `Draining` through it when a clean shutdown
+    /// Mesh addition: whether `/ready` answers 200. [`drain`] sends `Draining` through it when a clean shutdown
     /// begins; the mesh only ever moves it from `Starting` to `Ready`.
     readiness: Arc<watch::Sender<Readiness>>,
     /// Becomes `true` when the server stops, which closes every connection.
@@ -70,8 +70,7 @@ pub(crate) enum Readiness {
     /// Waiting for the first round of peer dials.
     Starting,
     Ready,
-    /// A clean shutdown has begun. Task 12 sets it.
-    #[allow(dead_code)]
+    /// A clean shutdown has begun: `/ready` answers 503, and browsers can't connect.
     Draining,
 }
 
@@ -96,7 +95,8 @@ impl Shared {
 /// Serves `settings`' applications on `listener`, over TLS when `tls` is set, until `stop`
 /// completes, then closes every connection.
 ///
-/// Mesh addition: with `mesh`, the server also links with its peers.
+/// Mesh addition: with `mesh`, the server also links with its peers. Once `stop` completes, the server drains, as
+/// [`drain`] describes, before the HTTP server stops listening.
 async fn serve(
     listener: TcpListener,
     settings: &Reverb,
@@ -151,31 +151,55 @@ async fn serve(
     }
     let stopped = async move {
         stop.await;
-        closing.shutdown.send_replace(true);
-        if let Some(mesh) = &closing.mesh {
-            mesh.stop();
-        }
+        // Mesh addition...
+        drain(&closing).await;
     };
 
-    match tls {
+    let served = match tls {
         None => {
             // Send each message as soon as it's written, rather than wait to fill a packet...
             let listener = listener.tap_io(|stream| {
                 let _ = stream.set_nodelay(true);
             });
-            axum::serve(listener, router).with_graceful_shutdown(stopped).await?;
+            axum::serve(listener, router).with_graceful_shutdown(stopped).await
         }
-        Some(config) => {
-            // Axum reads the client's address, for `request.ip()` in middleware, only through a tapped listener...
-            let listener = tls::TlsListener::new(listener, config)?.tap_io(|_| {});
-            axum::serve(listener, router).with_graceful_shutdown(stopped).await?;
-        }
+        // Mesh addition: a listener that fails is a failed server, which drains below...
+        Some(config) => match tls::TlsListener::new(listener, config) {
+            Ok(listener) => {
+                // Axum reads the client's address, for `request.ip()` in middleware, only through a tapped listener...
+                let listener = listener.tap_io(|_| {});
+                axum::serve(listener, router).with_graceful_shutdown(stopped).await
+            }
+            Err(error) => Err(error),
+        },
+    };
+
+    // Mesh addition: a server whose HTTP server failed still closes its connections and its links, and stops dialing...
+    if served.is_err() {
+        drain(&shared).await;
     }
 
+    served
+}
+
+/// Mesh addition: stops the server cleanly, while it still listens, so a rolling restart doesn't make presence
+/// members flicker.
+///
+/// In order: `/ready` answers 503 and browsers can't connect, so the load balancer sends them elsewhere; the mesh says
+/// `Bye`, so peers keep this server's members for the bye grace; each connection is told to reconnect at once and
+/// closed, which queues its members' `Left` deltas; then the links write their queues and close. Without scaling, only
+/// the first and third steps apply.
+async fn drain(shared: &Shared) {
+    shared.readiness.send_replace(Readiness::Draining);
+    if let Some(mesh) = &shared.mesh {
+        mesh.bye();
+    }
+    shared.shutdown.send_replace(true);
     // Upgraded connections outlive the HTTP server, so wait for them to send their close frames...
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, shared.shutdown.closed()).await;
-
-    Ok(())
+    if let Some(mesh) = &shared.mesh {
+        mesh.close(CLOSE_TIMEOUT).await;
+    }
 }
 
 /// The server's routes, behind whatever the application puts in front of them.

@@ -19,6 +19,7 @@ const CLOSE_WITHIN: Duration = Duration::from_millis(250);
 impl Mesh {
     /// Settles the link to `peer` and runs it until it closes. Returns whether it settled.
     pub(super) async fn link(self: Arc<Self>, socket: PeerSocket, peer: NodeId, address: SocketAddr) -> bool {
+        let _running = self.running.subscribe();
         let (mut sink, mut stream) = socket.split();
         let capacity = self.settings.queue_capacity;
         let arbiter = *self.node() < peer;
@@ -39,6 +40,7 @@ impl Mesh {
                     let reason = match unsettled {
                         Unsettled::Duplicate | Unsettled::Stale => "duplicate",
                         Unsettled::Stopped => "shutting down",
+                        Unsettled::SaidBye => "said bye",
                         #[cfg(test)]
                         Unsettled::Held => "held by a test",
                     };
