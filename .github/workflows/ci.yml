@@ -9,8 +9,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --component rustfmt clippy
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --component rustfmt,clippy
       # Test the newest laravel-rust 0.7.x.
       - run: cargo update
       - run: cargo fmt --check
