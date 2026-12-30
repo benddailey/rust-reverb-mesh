@@ -48,6 +48,10 @@ struct Options {
     tls: bool,
     seconds: u64,
     rate: u64,
+    /// Padding added to each event's data, in bytes.
+    payload_bytes: usize,
+    /// The receive buffer of each slow client, in bytes (0: the system's default).
+    slow_rcvbuf: u32,
 }
 
 fn options(file_limit: u64) -> Options {
@@ -56,6 +60,8 @@ fn options(file_limit: u64) -> Options {
         tls: false,
         seconds: 60,
         rate: 1000,
+        payload_bytes: 0,
+        slow_rcvbuf: 0,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -68,8 +74,12 @@ fn options(file_limit: u64) -> Options {
             "--connections" => options.connections = number("--connections") as usize,
             "--seconds" => options.seconds = number("--seconds"),
             "--rate" => options.rate = number("--rate"),
+            "--payload-bytes" => options.payload_bytes = number("--payload-bytes") as usize,
+            "--slow-rcvbuf" => options.slow_rcvbuf = number("--slow-rcvbuf") as u32,
             "--tls" => options.tls = true,
-            other => panic!("unknown option `{other}` (use --connections N, --tls, --seconds N, --rate N)"),
+            other => panic!(
+                "unknown option `{other}` (use --connections N, --tls, --seconds N, --rate N, --payload-bytes N, --slow-rcvbuf N)"
+            ),
         }
     }
     options
@@ -99,8 +109,13 @@ struct Dialer {
 }
 
 impl Dialer {
-    async fn connect(&self) -> std::io::Result<Boxed> {
-        let tcp = TcpStream::connect(self.address).await?;
+    /// Connects with a receive buffer of `rcvbuf` bytes, or the system's default for 0.
+    async fn connect(&self, rcvbuf: u32) -> std::io::Result<Boxed> {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        if rcvbuf > 0 {
+            socket.set_recv_buffer_size(rcvbuf)?;
+        }
+        let tcp = socket.connect(self.address).await?;
         tcp.set_nodelay(true)?;
         match &self.tls {
             None => Ok(Box::new(tcp)),
@@ -133,8 +148,12 @@ fn stamp(text: &str) -> Option<u64> {
 }
 
 /// Opens one connection, subscribes it to its channel and returns it once the server confirms.
-async fn open(dialer: &Dialer, channel: usize) -> Result<tokio_tungstenite::WebSocketStream<Boxed>, String> {
-    let stream = dialer.connect().await.map_err(|error| error.to_string())?;
+async fn open(
+    dialer: &Dialer,
+    channel: usize,
+    rcvbuf: u32,
+) -> Result<tokio_tungstenite::WebSocketStream<Boxed>, String> {
+    let stream = dialer.connect(rcvbuf).await.map_err(|error| error.to_string())?;
     let scheme = if dialer.tls.is_some() { "wss" } else { "ws" };
     let url = format!("{scheme}://localhost:{}/app/{APP_KEY}", dialer.address.port());
     let config = WebSocketConfig::default()
@@ -205,8 +224,8 @@ async fn slow_client(mut socket: tokio_tungstenite::WebSocketStream<Boxed>, shar
 }
 
 /// One keep-alive HTTP connection that posts signed events.
-async fn publisher(dialer: Dialer, per_second: u64, seconds: u64, offset: usize) -> u64 {
-    let mut stream = dialer.connect().await.expect("publisher connects");
+async fn publisher(dialer: Dialer, per_second: u64, seconds: u64, offset: usize, payload: usize) -> u64 {
+    let mut stream = dialer.connect(0).await.expect("publisher connects");
     let path = format!("/apps/{APP_ID}/events");
     let mut interval = tokio::time::interval(Duration::from_micros(1_000_000 / per_second));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
@@ -216,7 +235,7 @@ async fn publisher(dialer: Dialer, per_second: u64, seconds: u64, offset: usize)
     while Instant::now() < deadline {
         interval.tick().await;
         let channel = (sent as usize + offset) % CHANNELS;
-        let data = format!(r#"{{"t":{}}}"#, now_micros());
+        let data = format!(r#"{{"t":{},"pad":"{}"}}"#, now_micros(), "x".repeat(payload));
         let body =
             serde_json::json!({ "name": "tick", "channel": format!("load-{channel}"), "data": data }).to_string();
         let query = signed_query("POST", &path, body.as_bytes());
@@ -386,7 +405,7 @@ async fn main() {
             let permit = permits.acquire().await.unwrap();
             let mut last = String::new();
             for _ in 0..5 {
-                match open(&dialer, index % CHANNELS).await {
+                match open(&dialer, index % CHANNELS, if slow { options.slow_rcvbuf } else { 0 }).await {
                     Ok(socket) => {
                         drop(permit);
                         let task = if slow {
@@ -433,7 +452,15 @@ async fn main() {
     // Slow clients stop reading from here on (their tasks only sleep). Publish.
     shared.publishing.store(true, Ordering::Relaxed);
     let publishers: Vec<_> = (0..4)
-        .map(|offset| tokio::spawn(publisher(dialer.clone(), options.rate / 4, options.seconds, offset)))
+        .map(|offset| {
+            tokio::spawn(publisher(
+                dialer.clone(),
+                options.rate / 4,
+                options.seconds,
+                offset,
+                options.payload_bytes,
+            ))
+        })
         .collect();
     let mut last = 0;
     for second in 1..=options.seconds {
@@ -480,7 +507,7 @@ async fn main() {
     println!("server memory at the end of publishing: {memory} MiB");
     let pass = p99 < P99_LIMIT && reading_closed == 0 && delivered > 0;
     println!(
-        "PASS condition (reading clients' p99 < {P99_LIMIT:?} and no reading client closed): {}",
+        "PASS condition (reading clients' p99 < {P99_LIMIT:?}, no reading client closed, and something delivered): {}",
         if pass { "PASS" } else { "FAIL" }
     );
     drop(server);

@@ -526,6 +526,53 @@ async fn a_connection_that_stops_reading_doesnt_hold_up_the_others() {
     }
 }
 
+// Mesh addition: the other half of the test above, which only shows the others keep up. A connection that stops
+// reading is closed once more than `OUTBOX_CAPACITY` (1,024) messages wait for it.
+#[tokio::test]
+async fn a_connection_that_stops_reading_is_closed_by_the_server() {
+    const EVENTS: usize = 1_600;
+    let server = Server::start(|_| {}).await;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let stream = socket.connect(server.address).await.unwrap();
+    let url = format!("ws://{}/app/key?protocol=7", server.address);
+    let (socket, _) = tokio_tungstenite::client_async(url, MaybeTlsStream::Plain(stream))
+        .await
+        .unwrap();
+    let mut stalled = Browser {
+        socket,
+        id: String::new(),
+    };
+    stalled.receive().await;
+    stalled.subscribe("orders", None).await;
+    let mut reading = server.browser().await;
+    reading.subscribe("orders", None).await;
+
+    let data = "x".repeat(9000);
+    for _ in 0..EVENTS {
+        let (status, _) = server
+            .publish(json!({ "name": "Tick", "channel": "orders", "data": data }))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reading.receive().await["event"], "Tick");
+    }
+
+    // The server has closed the stalled browser. Reading what it buffered ends with the close, well short of every
+    // event...
+    let mut received = 0;
+    let ended = tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(Ok(message)) = stalled.socket.next().await {
+            if matches!(message, tokio_tungstenite::tungstenite::Message::Close(_)) {
+                return;
+            }
+            received += 1;
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the stalled browser was never closed");
+    assert!(received < EVENTS, "the stalled browser got all {received} events");
+}
+
 #[tokio::test]
 async fn serves_secure_websockets_with_the_configured_certificate() {
     use rustls::pki_types::pem::PemObject as _;

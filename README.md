@@ -8,7 +8,9 @@ servers **peer to peer**: no Redis, no broker. List the servers in one environme
 - The HTTP API answers for the whole cluster (channel occupancy, subscription and user counts, presence members,
   connection counts, terminating a user's connections).
 - Presence counts a user once across servers, and a crashed server's members leave the presence lists.
-- Rolling restarts and upgrades cause no outage.
+- Rolling restarts and upgrades are meant to cause no outage: the automated cluster tests exercise a clean stop and
+  restart, but the manual procedure behind a real load balancer has not been run (see
+  [docs/local-cluster.md](docs/local-cluster.md)).
 
 Built on `laravel-rust` 0.7. The framework is pre-1.0, so each minor release of it may need a matching release of
 this crate.
