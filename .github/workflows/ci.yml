@@ -1,0 +1,26 @@
+name: ci
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --component rustfmt,clippy
+      # Test the newest laravel-rust 0.7.x.
+      - run: cargo update
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - name: Fail when a newer laravel-rust minor is out
+        if: github.event_name == 'schedule'
+        run: |
+          version=$(cargo search laravel-rust --limit 1 | head -n1 | sed -E 's/^laravel-rust = "([^"]+)".*/\1/')
+          case "$version" in
+            0.7.*) ;;
+            *) echo "laravel-rust $version is out; release a matching reverb-mesh"; exit 1 ;;
+          esac
