@@ -12,14 +12,15 @@ servers **peer to peer**: no Redis, no broker. List the servers in one environme
   the manual procedure behind a real load balancer has not been run (see
   [docs/local-cluster.md](docs/local-cluster.md)).
 
-Built on `laravel-rust` 0.7. The framework is pre-1.0, so each minor release of it may need a matching release of
-this crate.
+Built on `laravel-rust` 0.7. This crate's version tracks the framework's minor version: `reverb-mesh` 0.7.x works
+with `laravel-rust` 0.7.x. The framework is pre-1.0, so each new framework minor (0.8, 0.9, ...) gets a matching
+`reverb-mesh` minor; patch releases (0.7.1, 0.7.2) carry this crate's own fixes.
 
 ## Adopting it
 
 ```toml
 laravel-rust = { version = "0.7", features = ["reverb", ...] }
-reverb-mesh = "0.1"
+reverb-mesh = "0.7"
 ```
 
 ```rust
@@ -126,8 +127,8 @@ reconnect elsewhere within the grace never produce a `member_removed`.
   parallel with a 1 second timeout. A peer that doesn't answer is left out, so during a failure a count can
   undercount instead of failing. Publishing itself never waits on a peer; each peer link has a bounded queue, and a
   peer that falls behind has its link dropped and redialed.
-- **Mixed versions.** 0.1 is the first release, so there is nothing to mix with yet. From 0.2 on, the policy is
-  that during a rolling upgrade, servers on a release and the one before it keep talking: the handshake picks the
+- **Mixed versions.** 0.7.0 is the first release, so there is nothing to mix with yet. From then on, the policy
+  is that during a rolling upgrade, servers on a release and the one before it keep talking: the handshake picks the
   highest protocol version both speak, unknown messages are ignored and logged, and an unknown kind of question is
   answered empty. This is not yet tested across releases.
 

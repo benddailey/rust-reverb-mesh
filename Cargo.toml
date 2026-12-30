@@ -1,12 +1,16 @@
 [package]
 name = "reverb-mesh"
 description = "A fork of the Laravel for Rust Reverb server that scales across a mesh of peer servers"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
+repository = "https://github.com/benddailey/rust-reverb-mesh"
+readme = "README.md"
+keywords = ["laravel", "reverb", "websocket", "pusher", "cluster"]
+categories = ["web-programming::websocket", "network-programming"]
 # Only the tests read these certificates and their private key.
-exclude = ["/src/server/testdata"]
+exclude = ["/src/server/testdata", "/docs/superpowers", "/.github", "/scripts"]
 
 [dependencies]
 laravel = { package = "laravel-rust", version = "0.7", default-features = false }
