@@ -25,7 +25,7 @@ for example:
 
 ```text
 [8080] Reverb running at `ws://127.0.0.1:8080`. Press Ctrl+C to stop. Scaling with REVERB_SCALING as node `232a...`.
-[8080] Peer `59ef...` linked at `127.0.0.1:37662`.
+[8080] Peer `59ef...` linked at `127.0.0.1:37662` (protocol v1).
 ```
 
 ## Check it by hand

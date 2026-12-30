@@ -8,8 +8,8 @@ servers **peer to peer**: no Redis, no broker. List the servers in one environme
 - The HTTP API answers for the whole cluster (channel occupancy, subscription and user counts, presence members,
   connection counts, terminating a user's connections).
 - Presence counts a user once across servers, and a crashed server's members leave the presence lists.
-- Rolling restarts and upgrades are meant to cause no outage: the automated cluster tests exercise a clean stop and
-  restart, but the manual procedure behind a real load balancer has not been run (see
+- Rolling restarts and upgrades are meant to cause no outage: the automated cluster tests exercise a clean stop, but
+  the manual procedure behind a real load balancer has not been run (see
   [docs/local-cluster.md](docs/local-cluster.md)).
 
 Built on `laravel-rust` 0.7. The framework is pre-1.0, so each minor release of it may need a matching release of
@@ -77,6 +77,9 @@ Connections stay on the server they first reach, and the balancer balances conne
 - **A tunnel timeout long enough for WebSockets** (`timeout tunnel 1h` in HAProxy).
 - **A health check on `/ready`** (`option httpchk GET /ready` and `http-check expect status 200`).
 - **No sticky sessions or cookies.** Any server serves any client.
+- **Block `{prefix}/_mesh` at the balancer** (`/_mesh`, or `/reverb/_mesh` under a path prefix). Only peers dial
+  it, directly; the handshake keeps everyone else out, but clients have no reason to reach it
+  (`http-request deny if { path_end /_mesh }` in HAProxy).
 
 [`docs/haproxy.cfg`](docs/haproxy.cfg) is a working example. The routes are under `REVERB_SERVER_PATH` if you set
 one (`/reverb/ready`).
@@ -87,15 +90,18 @@ one (`/reverb/ready`).
 - `/ready` answers `200` with `{"ready":true,"peers":N}` when the server can take clients, `503` with
   `{"ready":false,"peers":N}` otherwise. `peers` is the number of peers currently linked. With scaling on, it is
   503 until the first round of peer dials has finished (each dial succeeded, failed or timed out) or 2 seconds have
-  passed since start, so a new server has its peers' presence before it accepts clients; and 503 again once a
-  clean shutdown begins, so the balancer stops sending new connections. With scaling off it is 200 as soon as the
-  server listens.
+  passed since start, so the balancer holds clients back until the server's first links are up (their presence
+  snapshots follow moments later); and 503 again once a clean shutdown begins, so the balancer stops sending new
+  connections. `/ready` only advises the balancer: the server doesn't refuse clients while it starts. With scaling
+  off it is 200 as soon as the server listens.
+- Like `/up`, `/ready` sits behind the app's `with_reverb` middleware. Middleware that rejects the balancer's
+  health check (an IP allowlist, authentication) takes every server out of the pool.
 
 ### Stopping a server
 
-A clean stop (Ctrl+C or SIGTERM, as in a rolling restart) first answers 503 on `/ready` and stops accepting
-clients; tells the peers it is going, so they keep its presence members for a short 5 second reconnect grace
-instead of the 10 second crash grace; sends each client `pusher:error` 4200 ("Server is restarting; reconnect"),
+A clean stop (Ctrl+C or SIGTERM, as in a rolling restart) first tells the peers it is going, so they keep its
+presence members for a short 5 second reconnect grace instead of the 10 second crash grace; answers 503 on `/ready`
+and stops accepting clients; sends each client `pusher:error` 4200 ("Server is restarting; reconnect"),
 so pusher-js reconnects at once through the balancer; flushes what is queued for peers; and closes. Users who
 reconnect elsewhere within the grace never produce a `member_removed`.
 
@@ -120,8 +126,10 @@ reconnect elsewhere within the grace never produce a `member_removed`.
   parallel with a 1 second timeout. A peer that doesn't answer is left out, so during a failure a count can
   undercount instead of failing. Publishing itself never waits on a peer; each peer link has a bounded queue, and a
   peer that falls behind has its link dropped and redialed.
-- **Mixed versions.** During a rolling upgrade, servers on this release and the one before it keep talking
-  (the handshake picks the lower protocol version, and unknown messages are ignored and logged).
+- **Mixed versions.** 0.1 is the first release, so there is nothing to mix with yet. From 0.2 on, the policy is
+  that during a rolling upgrade, servers on a release and the one before it keep talking: the handshake picks the
+  highest protocol version both speak, unknown messages are ignored and logged, and an unknown kind of question is
+  answered empty. This is not yet tested across releases.
 
 ## Trust model
 
@@ -138,7 +146,7 @@ subscription and message):
 
 | Line | Meaning |
 |---|---|
-| ``Peer `<node>` linked at `<address>`.`` | A link is up. |
+| ``Peer `<node>` linked at `<address>` (protocol v<n>).`` | A link is up, speaking protocol version `<n>`. |
 | ``Peer `<node>` lost: <reason>.`` | A link dropped. |
 | ``Peer handshake with `<address>` refused: <reason>.`` | Warning. Bad proof, no shared `APP_KEY`, app ID mismatch or protocol version. |
 | ``Peer `<node>` fell behind and its queue filled; closing the link.`` | Warning. The peer was too slow; the link is redialed. |
