@@ -253,6 +253,25 @@ async fn publishes_events_to_subscribers_except_the_sender() {
     assert_eq!((status, body), (StatusCode::OK, json!({ "connections": 2 })));
 }
 
+// Mesh addition: with scaling off, a connection subscribing again as another user behaves as upstream's, which
+// sends no `member_removed` for the user it replaced...
+#[tokio::test]
+async fn without_scaling_subscribing_again_as_another_user_sends_no_member_removed() {
+    let server = Server::start(|_| {}).await;
+    let mut jess = server.browser().await;
+    let mut taylor = server.browser().await;
+    jess.subscribe("presence-team.1", Some(json!({ "user_id": 2 }))).await;
+
+    taylor.subscribe("presence-team.1", Some(json!({ "user_id": 1 }))).await;
+    assert_eq!(jess.receive().await["event"], "pusher_internal:member_added");
+
+    taylor.subscribe("presence-team.1", Some(json!({ "user_id": 3 }))).await;
+    let added = jess.receive().await;
+    assert_eq!(added["event"], "pusher_internal:member_added");
+    assert_eq!(added["data"], json!({ "user_id": 3 }));
+    jess.receives_nothing().await;
+}
+
 #[tokio::test]
 async fn private_channels_need_a_signature_for_this_socket() {
     let server = Server::start(|_| {}).await;
