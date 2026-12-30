@@ -2,6 +2,9 @@ use crate::console::ConsoleInternals as _;
 
 use super::{Log, front, serve};
 use crate::console::{Commands, Console, clap, trap_stop};
+use crate::mesh::config::{MeshSettings, from_env};
+use crate::mesh::{MeshOptions, NodeId};
+use laravel::config::Env;
 
 pub fn register(commands: &mut Commands) {
     commands.add::<Start>();
@@ -54,6 +57,24 @@ impl Start {
             return Ok(1);
         }
 
+        // Mesh addition: scaling across the servers listed in REVERB_SCALING.
+        let app = &crate::config().app;
+        let mesh = match scaling(
+            &Env::from_process(),
+            settings.port,
+            app.key.as_deref(),
+            &app.previous_keys,
+        ) {
+            Ok(settings) => settings.map(|settings| MeshOptions {
+                settings,
+                node: NodeId::random(),
+            }),
+            Err(error) => {
+                console.error(error);
+                return Ok(1);
+            }
+        };
+
         let front = front();
         let tls = settings
             .tls
@@ -68,7 +89,8 @@ impl Start {
             .await
             .with_context(|| format!("failed to listen on `{}:{}`", settings.host, settings.port))?;
         let local = listener.local_addr()?;
-        let (log, mut activities) = if self.debug {
+        // Mesh addition: scaling always logs, for the mesh's activities.
+        let (log, mut activities) = if self.debug || mesh.is_some() {
             let (log, activities) = Log::new();
             (log, Some(activities))
         } else {
@@ -80,12 +102,15 @@ impl Start {
         };
 
         let scheme = if tls.is_some() { "wss" } else { "ws" };
+        let scaled = mesh
+            .as_ref()
+            .map(|mesh| format!(" Scaling with REVERB_SCALING as node `{}`.", mesh.node))
+            .unwrap_or_default();
         console.info(format!(
-            "Reverb running at `{scheme}://{local}{path}`. Press Ctrl+C to stop."
+            "Reverb running at `{scheme}://{local}{path}`. Press Ctrl+C to stop.{scaled}"
         ));
 
-        // Task 13 reads the mesh's settings from `REVERB_SCALING`.
-        let server = serve(listener, &settings, &front, tls, log, None, async move {
+        let server = serve(listener, &settings, &front, tls, log, mesh, async move {
             let _ = stop.wait_for(|stopped| *stopped).await;
         });
         let mut server = std::pin::pin!(server);
@@ -96,6 +121,10 @@ impl Start {
                     break;
                 }
                 Some(activity) = async { activities.as_mut()?.recv().await } => {
+                    // Mesh addition: without `--debug`, only the mesh's activities print.
+                    if !self.debug && activity.is_client() {
+                        continue;
+                    }
                     if activity.is_failure() {
                         console.warn(activity.to_string());
                     } else {
@@ -107,6 +136,21 @@ impl Start {
 
         Ok(0)
     }
+}
+
+/// The mesh's settings from `REVERB_SCALING` in `env`; `Ok(None)` when scaling is unset or blank.
+fn scaling(
+    env: &Env,
+    port: u16,
+    app_key: Option<&str>,
+    previous_keys: &[String],
+) -> Result<Option<MeshSettings>, String> {
+    from_env(
+        env.get::<String>("REVERB_SCALING").as_deref(),
+        port,
+        app_key,
+        previous_keys,
+    )
 }
 
 /// Raises the process's limit on open files as far as the system allows, since every connection
@@ -129,5 +173,25 @@ fn raise_open_file_limit() {
             limit.rlim_cur = most;
             libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaling_reads_reverb_scaling_and_needs_app_key() {
+        let env = Env::from_iter([("REVERB_SCALING", "10.0.0.1")]);
+
+        let error = scaling(&env, 8080, None, &[]).expect_err("an error without APP_KEY");
+        assert!(error.contains("APP_KEY"), "{error}");
+
+        let settings = scaling(&env, 8080, Some("k"), &[]).unwrap().expect("scaling on");
+        assert_eq!(settings.peers.len(), 1);
+        assert_eq!(settings.peers[0].host, "10.0.0.1");
+        assert_eq!(settings.peers[0].port, 8080);
+
+        assert!(scaling(&Env::default(), 8080, Some("k"), &[]).unwrap().is_none());
     }
 }

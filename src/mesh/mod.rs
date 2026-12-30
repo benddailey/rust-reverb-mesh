@@ -58,8 +58,6 @@ use crate::server::{Activity, App, Log, Readiness};
 pub(crate) struct NodeId(Arc<str>);
 
 impl NodeId {
-    // Task 13's `reverb:start` draws the node ID; until then only tests do.
-    #[allow(dead_code)]
     pub(crate) fn random() -> NodeId {
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes).expect("the operating system's random number generator is unavailable");

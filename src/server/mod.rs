@@ -323,6 +323,21 @@ pub(crate) enum Activity {
 }
 
 impl Activity {
+    // Mesh addition: whether the activity happened on a client's connection, which prints only
+    // with `--debug`.
+    fn is_client(&self) -> bool {
+        matches!(
+            self,
+            Self::Opened { .. }
+                | Self::Closed { .. }
+                | Self::Subscribed { .. }
+                | Self::Unsubscribed { .. }
+                | Self::Whispered { .. }
+                | Self::Published { .. }
+                | Self::Failed { .. }
+        )
+    }
+
     /// Whether the activity is printed as a warning.
     fn is_failure(&self) -> bool {
         matches!(

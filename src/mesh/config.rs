@@ -129,8 +129,6 @@ impl MeshSettings {
 }
 
 /// `Ok(None)` when scaling is unset or blank (a single server).
-// Task 13's `reverb:start` reads the settings with it.
-#[allow(dead_code)]
 pub(crate) fn from_env(
     scaling: Option<&str>,
     default_port: u16,
