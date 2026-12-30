@@ -453,6 +453,18 @@ impl Peers {
             node: node.clone(),
         }
     }
+
+    /// Ends every link at once, sending nothing more on any but its close, and settles no more: what a crash does to
+    /// them.
+    pub(super) fn cut(&self) {
+        let nodes = self.nodes();
+        self.0.stopped.store(true, Ordering::Relaxed);
+        for state in nodes.values() {
+            if let Some(link) = state.link() {
+                link.closer.close("cut by a test");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

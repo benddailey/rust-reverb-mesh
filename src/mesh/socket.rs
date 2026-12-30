@@ -7,6 +7,7 @@ use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
@@ -42,12 +43,10 @@ fn binary() -> io::Error {
 impl PeerSocket {
     pub(crate) fn from_axum(socket: WebSocket) -> PeerSocket {
         let (sink, stream) = socket.split();
-        let sink = sink.sink_map_err(io::Error::other).with(|out: Outgoing| async move {
-            Ok::<_, io::Error>(match out {
-                Outgoing::Text(text) => AxumMessage::Text(text.as_ref().into()),
-                Outgoing::Ping => AxumMessage::Ping(Default::default()),
-                Outgoing::Close => AxumMessage::Close(None),
-            })
+        let sink = adapt(sink, |out| match out {
+            Outgoing::Text(text) => AxumMessage::Text(text.as_ref().into()),
+            Outgoing::Ping => AxumMessage::Ping(Default::default()),
+            Outgoing::Close => AxumMessage::Close(None),
         });
         let stream = stream.map(|message| match message.map_err(io::Error::other)? {
             AxumMessage::Text(text) => Ok(Incoming::Text(text.as_str().to_owned())),
@@ -57,7 +56,7 @@ impl PeerSocket {
             AxumMessage::Binary(_) => Err(binary()),
         });
         PeerSocket {
-            sink: Box::pin(sink),
+            sink,
             stream: Box::pin(stream),
         }
     }
@@ -67,12 +66,10 @@ impl PeerSocket {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (sink, stream) = socket.split();
-        let sink = sink.sink_map_err(io::Error::other).with(|out: Outgoing| async move {
-            Ok::<_, io::Error>(match out {
-                Outgoing::Text(text) => TungsteniteMessage::text(text.as_ref()),
-                Outgoing::Ping => TungsteniteMessage::Ping(Default::default()),
-                Outgoing::Close => TungsteniteMessage::Close(None),
-            })
+        let sink = adapt(sink, |out| match out {
+            Outgoing::Text(text) => TungsteniteMessage::text(text.as_ref()),
+            Outgoing::Ping => TungsteniteMessage::Ping(Default::default()),
+            Outgoing::Close => TungsteniteMessage::Close(None),
         });
         let stream = stream.filter_map(|message| async move {
             Some(match message.map_err(io::Error::other) {
@@ -87,7 +84,7 @@ impl PeerSocket {
             })
         });
         PeerSocket {
-            sink: Box::pin(sink),
+            sink,
             stream: Box::pin(stream),
         }
     }
@@ -115,5 +112,84 @@ impl PeerSocket {
 
     pub(crate) fn split(self) -> (PeerSink, PeerStream) {
         (self.sink, self.stream)
+    }
+}
+
+/// A WebSocket's sink as a [`PeerSink`], converting each message with `convert`.
+fn adapt<S, M, E>(sink: S, convert: fn(Outgoing) -> M) -> PeerSink
+where
+    S: Sink<M, Error = E> + Send + Unpin + 'static,
+    M: Send + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    Box::pin(Adapted { sink, convert })
+}
+
+/// A sink of [`Outgoing`] messages over a WebSocket's own sink. Each error is converted as it comes, so a sink that
+/// fails keeps failing, where `sink_map_err` panics on its second error.
+struct Adapted<S, M> {
+    sink: S,
+    convert: fn(Outgoing) -> M,
+}
+
+impl<S, M, E> Sink<Outgoing> for Adapted<S, M>
+where
+    S: Sink<M, Error = E> + Unpin,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    type Error = io::Error;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.sink).poll_ready(cx).map_err(io::Error::other)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, item: Outgoing) -> io::Result<()> {
+        let message = (self.convert)(item);
+        Pin::new(&mut self.sink).start_send(message).map_err(io::Error::other)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.sink).poll_flush(cx).map_err(io::Error::other)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.sink).poll_close(cx).map_err(io::Error::other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sink whose every operation fails, as a socket's does once its connection is gone.
+    struct Broken;
+
+    impl Sink<String> for Broken {
+        type Error = io::Error;
+
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, _: String) -> io::Result<()> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sink_reports_every_failure_rather_than_panicking_after_the_first() {
+        let mut sink = adapt(Broken, |_| String::new());
+
+        assert!(sink.send(Outgoing::Ping).await.is_err());
+        assert!(sink.send(Outgoing::Close).await.is_err());
+        assert!(sink.close().await.is_err());
     }
 }

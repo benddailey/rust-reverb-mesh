@@ -163,5 +163,7 @@ async fn write(mut sink: PeerSink, mut queue: mpsc::Receiver<Arc<str>>, closer: 
             break;
         }
     }
-    let _ = timeout(CLOSE_WITHIN, sink.send(Outgoing::Close)).await;
+    // Closing the sink sends a close frame, or, when the peer closed first, flushes the reply to its close, which a
+    // write racing the peer's close fails to send. On a connection that's gone, it fails at once...
+    let _ = timeout(CLOSE_WITHIN, sink.close()).await;
 }

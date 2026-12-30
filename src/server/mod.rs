@@ -188,7 +188,8 @@ async fn serve(
 /// In order: `/ready` answers 503 and browsers can't connect, so the load balancer sends them elsewhere; the mesh says
 /// `Bye`, so peers keep this server's members for the bye grace; each connection is told to reconnect at once and
 /// closed, which queues its members' `Left` deltas; then the links write their queues and close. Without scaling, only
-/// the first and third steps apply.
+/// the first and third steps apply, which still differs from upstream, as agreed: the server answers 503 while it
+/// drains, sends the 4200 error before each close, and keeps listening for up to `CLOSE_TIMEOUT` while connections close.
 async fn drain(shared: &Shared) {
     shared.readiness.send_replace(Readiness::Draining);
     if let Some(mesh) = &shared.mesh {

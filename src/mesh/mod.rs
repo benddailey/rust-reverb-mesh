@@ -479,4 +479,13 @@ impl Mesh {
     pub(crate) fn drop_link(&self, node: &NodeId) -> peers::HeldLink {
         self.peers.hold(node)
     }
+
+    /// Stops dialing and ends every link at once, as a crash would, so that nothing the server does as it goes, such as
+    /// its members leaving as their connections drop, reaches its peers.
+    pub(crate) fn cut(&self) {
+        for dialer in lock(&self.dialers).drain(..) {
+            dialer.abort();
+        }
+        self.peers.cut();
+    }
 }

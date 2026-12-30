@@ -19,7 +19,7 @@ use crate::config::reverb::{App as Settings, Reverb, Tls};
 use crate::mesh::config::{MeshSettings, PeerEntry, Timing};
 use crate::mesh::handshake::{Identity, dial};
 use crate::mesh::keys::{apps_fingerprint, keys_from};
-use crate::mesh::socket::{Outgoing, PeerSocket};
+use crate::mesh::socket::{Incoming, Outgoing, PeerSocket};
 use crate::mesh::wire::{ChannelMembers, Envelope, Member, PROTOCOL, Question, Reply};
 use crate::mesh::{MeshOptions, NodeId};
 
@@ -269,6 +269,11 @@ impl Node {
 
     /// Ends the server at once, dropping its tasks and connections as a crash would.
     fn kill(&mut self) {
+        // Dropping the runtime's tasks drops their sessions, whose members' `Left` deltas a link not yet dropped could
+        // still send; a crashed server sends nothing, so its links end first...
+        if let Some(mesh) = crate::mesh::mesh_of(&self.node_id) {
+            mesh.cut();
+        }
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
@@ -535,6 +540,31 @@ async fn messages_a_peer_cannot_read_are_ignored_and_keep_the_link() {
         assert_eq!(ignored.await.map(|(_, node)| node), Some(me.node.clone()));
     }
     assert_eq!(cluster.nodes[0].connected(), 1);
+}
+
+#[tokio::test]
+async fn a_peer_that_closes_first_gets_the_close_handshakes_reply() {
+    use futures_util::StreamExt as _;
+
+    let mut cluster = Cluster::start(1, |_, _, _| {}).await;
+    let (mut sink, mut stream) = link_by_hand(&cluster.nodes[0], &fake_peer()).await.split();
+
+    sink.send(Outgoing::Close).await.unwrap();
+
+    // The server answers the close rather than drop the connection...
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match timeout_at(deadline, stream.next()).await.expect("the server's reply") {
+            Some(Ok(Incoming::Close)) => break,
+            Some(Ok(Incoming::Ping | Incoming::Pong)) => {}
+            other => panic!("expected the server's close, got {other:?}"),
+        }
+    }
+    let lost = cluster.first_logged(&[0], |activity| match activity {
+        Activity::PeerLost { reason, .. } => Some(reason.clone()),
+        _ => None,
+    });
+    assert_eq!(lost.await.map(|(_, reason)| reason).as_deref(), Some("closed by peer"));
 }
 
 #[tokio::test]
@@ -1546,8 +1576,9 @@ async fn a_server_that_says_bye_keeps_its_members_until_the_bye_grace() {
     assert_eq!(member_change(&mut observer).await, ("added", json!(9)));
 
     // A server shutting down says `Bye`, then its members leave as it closes their connections...
-    socket.send(&Envelope::Bye).await.unwrap();
+    // The server may start its grace before the send returns...
     let said = Instant::now();
+    socket.send(&Envelope::Bye).await.unwrap();
     let left = Envelope::Left {
         app: "app".into(),
         channel: "presence-room".into(),
@@ -1636,7 +1667,8 @@ async fn ready_turns_503_when_stopping() {
     let mut cluster = Cluster::start(2, |_, _, _| {}).await;
     cluster.settled().await;
     // A peer that falls silent as the server stops, so that its link takes the liveness timeout to close and the
-    // server drains for that long...
+    // server drains for that long. The test relies on that: `Mesh::close` waits for the silent peer's link to end,
+    // and without it the server stops listening a few milliseconds after it begins to drain...
     let (mut sink, stream) = link_by_hand(&cluster.nodes[1], &fake_peer()).await.split();
     let pinging = tokio::spawn(async move {
         loop {
@@ -1654,8 +1686,8 @@ async fn ready_turns_503_when_stopping() {
 
     let address = cluster.nodes[1].address;
     pinging.abort();
-    let ((), (unavailable, refused)) = tokio::join!(cluster.nodes[1].stop(), async move {
-        let (mut unavailable, mut refused) = (0, 0);
+    let ((), (unavailable, refused, refused_peers)) = tokio::join!(cluster.nodes[1].stop(), async move {
+        let (mut unavailable, mut refused, mut refused_peers) = (0, 0, 0);
         // Until the server stops listening...
         while let Ok(response) = reqwest::get(format!("http://{address}/ready")).await {
             if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
@@ -1670,13 +1702,24 @@ async fn ready_turns_503_when_stopping() {
                     // The server stopped listening meanwhile...
                     Err(_) => {}
                 }
+                // Nor does a peer link with it...
+                match tokio_tungstenite::connect_async(format!("ws://{address}/_mesh")).await {
+                    Err(tokio_tungstenite::tungstenite::Error::Http(response))
+                        if response.status() == StatusCode::SERVICE_UNAVAILABLE =>
+                    {
+                        refused_peers += 1;
+                    }
+                    Ok(_) => panic!("a peer's upgrade was accepted by a draining server"),
+                    Err(_) => {}
+                }
             }
             sleep(Duration::from_millis(10)).await;
         }
-        (unavailable, refused)
+        (unavailable, refused, refused_peers)
     });
 
     assert!(unavailable >= 1, "/ready never answered 503 while stopping");
     assert!(refused >= 1, "no upgrade was refused while stopping");
+    assert!(refused_peers >= 1, "no peer upgrade was refused while stopping");
     drop(stream);
 }
