@@ -782,7 +782,8 @@ impl Session {
                     channel: name.clone(),
                     user_id: left.user_id.clone(),
                 });
-                if left.cluster {
+                // ...and with scaling off it sends no `member_removed`, as upstream's doesn't.
+                if left.cluster && self.app.peers.is_some() {
                     channel.broadcast(&frame::member_removed(&name, &left.user_id), Some(self.id.as_str()));
                 }
             }
