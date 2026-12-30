@@ -185,16 +185,17 @@ async fn serve(
 /// Mesh addition: stops the server cleanly, while it still listens, so a rolling restart doesn't make presence
 /// members flicker.
 ///
-/// In order: `/ready` answers 503 and browsers can't connect, so the load balancer sends them elsewhere; the mesh says
-/// `Bye`, so peers keep this server's members for the bye grace; each connection is told to reconnect at once and
-/// closed, which queues its members' `Left` deltas; then the links write their queues and close. Without scaling, only
-/// the first and third steps apply, which still differs from upstream, as agreed: the server answers 503 while it
+/// In order: the mesh says `Bye` and settles no more links, so peers keep this server's members for the bye grace;
+/// `/ready` answers 503 and browsers can't connect, so the load balancer sends them elsewhere; each connection is told
+/// to reconnect at once and closed, which queues its members' `Left` deltas; then the links write their queues and
+/// close. The mesh stops first, so `/_mesh` refuses peers by the time `/ready` says the server drains. Without scaling,
+/// only the second and third steps apply, which still differs from upstream, as agreed: the server answers 503 while it
 /// drains, sends the 4200 error before each close, and keeps listening for up to `CLOSE_TIMEOUT` while connections close.
 async fn drain(shared: &Shared) {
-    shared.readiness.send_replace(Readiness::Draining);
     if let Some(mesh) = &shared.mesh {
         mesh.bye();
     }
+    shared.readiness.send_replace(Readiness::Draining);
     shared.shutdown.send_replace(true);
     // Upgraded connections outlive the HTTP server, so wait for them to send their close frames...
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, shared.shutdown.closed()).await;
@@ -239,19 +240,50 @@ fn router(shared: Arc<Shared>, settings: &Reverb, front: &Front) -> Router {
 
 /// Where the server reports what happens on its connections, when `--debug` asks for it.
 #[derive(Clone, Default)]
-pub(crate) struct Log(Option<mpsc::Sender<Activity>>);
+pub(crate) struct Log {
+    sender: Option<mpsc::Sender<Activity>>,
+    // Mesh addition: whether the clients' activities are recorded, or only the mesh's.
+    clients: bool,
+}
 
 impl Log {
     pub(crate) fn new() -> (Self, mpsc::Receiver<Activity>) {
         let (sender, receiver) = mpsc::channel(LOG_CAPACITY);
 
-        (Self(Some(sender)), receiver)
+        (
+            Self {
+                sender: Some(sender),
+                clients: true,
+            },
+            receiver,
+        )
+    }
+
+    /// Mesh addition: a log of the mesh's activities only, as scaling without `--debug` prints them. The clients'
+    /// activities are never built, nor take room the mesh's need.
+    pub(crate) fn without_clients() -> (Self, mpsc::Receiver<Activity>) {
+        let (log, receiver) = Self::new();
+
+        (Self { clients: false, ..log }, receiver)
     }
 
     /// Records the activity `describe` returns, which runs only when the log is on.
     pub(crate) fn record(&self, describe: impl FnOnce() -> Activity) {
-        if let Some(sender) = &self.0 {
-            let _ = sender.try_send(describe());
+        if let Some(sender) = &self.sender
+            && self.clients
+        {
+            let activity = describe();
+            debug_assert!(activity.is_client(), "{activity:?} is recorded with `record_mesh`");
+            let _ = sender.try_send(activity);
+        }
+    }
+
+    /// Mesh addition: records the mesh's activity `describe` returns, which runs only when the log is on.
+    pub(crate) fn record_mesh(&self, describe: impl FnOnce() -> Activity) {
+        if let Some(sender) = &self.sender {
+            let activity = describe();
+            debug_assert!(!activity.is_client(), "{activity:?} is recorded with `record`");
+            let _ = sender.try_send(activity);
         }
     }
 }
@@ -292,6 +324,8 @@ pub(crate) enum Activity {
     PeerConnected {
         node: NodeId,
         address: SocketAddr,
+        /// The protocol version the link speaks.
+        version: u32,
     },
     PeerLost {
         node: NodeId,
@@ -324,18 +358,24 @@ pub(crate) enum Activity {
 
 impl Activity {
     // Mesh addition: whether the activity happened on a client's connection, which prints only
-    // with `--debug`.
+    // with `--debug`. Every activity says, so a new one must choose.
     fn is_client(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::Opened { .. }
-                | Self::Closed { .. }
-                | Self::Subscribed { .. }
-                | Self::Unsubscribed { .. }
-                | Self::Whispered { .. }
-                | Self::Published { .. }
-                | Self::Failed { .. }
-        )
+            | Self::Closed { .. }
+            | Self::Subscribed { .. }
+            | Self::Unsubscribed { .. }
+            | Self::Whispered { .. }
+            | Self::Published { .. }
+            | Self::Failed { .. } => true,
+            Self::PeerConnected { .. }
+            | Self::PeerLost { .. }
+            | Self::HandshakeRefused { .. }
+            | Self::PeerOverflow { .. }
+            | Self::PeerIgnored { .. }
+            | Self::ResolveFailed { .. }
+            | Self::AddressChangedNode { .. } => false,
+        }
     }
 
     /// Whether the activity is printed as a warning.
@@ -393,7 +433,9 @@ impl std::fmt::Display for Activity {
                 error.message()
             ),
             // Mesh addition...
-            Self::PeerConnected { node, address } => write!(f, "Peer `{node}` linked at `{address}`."),
+            Self::PeerConnected { node, address, version } => {
+                write!(f, "Peer `{node}` linked at `{address}` (protocol v{version}).")
+            }
             Self::PeerLost { node, reason } => write!(f, "Peer `{node}` lost: {reason}."),
             Self::HandshakeRefused { address, reason } => {
                 write!(f, "Peer handshake with `{address}` refused: {reason}.")

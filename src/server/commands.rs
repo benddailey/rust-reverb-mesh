@@ -89,9 +89,12 @@ impl Start {
             .await
             .with_context(|| format!("failed to listen on `{}:{}`", settings.host, settings.port))?;
         let local = listener.local_addr()?;
-        // Mesh addition: scaling always logs, for the mesh's activities.
-        let (log, mut activities) = if self.debug || mesh.is_some() {
+        // Mesh addition: scaling always logs, for the mesh's activities; the clients' only with `--debug`.
+        let (log, mut activities) = if self.debug {
             let (log, activities) = Log::new();
+            (log, Some(activities))
+        } else if mesh.is_some() {
+            let (log, activities) = Log::without_clients();
             (log, Some(activities))
         } else {
             (Log::default(), None)
@@ -121,10 +124,6 @@ impl Start {
                     break;
                 }
                 Some(activity) = async { activities.as_mut()?.recv().await } => {
-                    // Mesh addition: without `--debug`, only the mesh's activities print.
-                    if !self.debug && activity.is_client() {
-                        continue;
-                    }
                     if activity.is_failure() {
                         console.warn(activity.to_string());
                     } else {
@@ -156,7 +155,7 @@ fn scaling(
 /// Raises the process's limit on open files as far as the system allows, since every connection
 /// holds one. Systems often start processes with a limit of 1024 or fewer.
 #[cfg(unix)]
-fn raise_open_file_limit() {
+pub(super) fn raise_open_file_limit() {
     // SAFETY: both calls only read and write the limit on this stack...
     unsafe {
         let mut limit: libc::rlimit = std::mem::zeroed();

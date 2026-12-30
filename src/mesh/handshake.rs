@@ -26,8 +26,7 @@ pub(crate) struct Identity {
 #[derive(Debug)]
 pub(crate) struct Handshaken {
     pub node: NodeId,
-    // Only one protocol version exists yet, so nothing depends on it.
-    #[allow(dead_code)]
+    /// The version both sides speak on the link: a message or question kind newer than it isn't sent there.
     pub version: u32,
 }
 

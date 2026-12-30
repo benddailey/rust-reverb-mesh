@@ -795,3 +795,32 @@ async fn stopping_tells_browsers_to_reconnect_at_once() {
         .unwrap()
         .unwrap();
 }
+
+// Mesh addition: scaling logs the mesh's activities without `--debug`, and skips the clients' unbuilt.
+#[test]
+fn a_log_without_clients_builds_and_sends_only_the_mesh_activities() {
+    let (log, mut activities) = Log::without_clients();
+    let node = crate::mesh::NodeId::random();
+
+    log.record(|| panic!("a client activity is built only when it prints"));
+    log.record_mesh(|| super::Activity::PeerOverflow { node: node.clone() });
+
+    assert!(matches!(
+        activities.try_recv(),
+        Ok(super::Activity::PeerOverflow { node: overflowed }) if overflowed == node
+    ));
+    assert!(activities.try_recv().is_err());
+
+    let (log, mut activities) = Log::new();
+    log.record(|| super::Activity::Published {
+        event: "e".into(),
+        channel: "c".into(),
+        recipients: 0,
+    });
+    log.record_mesh(|| super::Activity::PeerOverflow { node: node.clone() });
+    assert!(matches!(activities.try_recv(), Ok(super::Activity::Published { .. })));
+    assert!(matches!(
+        activities.try_recv(),
+        Ok(super::Activity::PeerOverflow { .. })
+    ));
+}

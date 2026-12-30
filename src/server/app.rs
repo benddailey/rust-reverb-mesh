@@ -239,7 +239,7 @@ impl App {
             let mut relayed = false;
             let recipients = self.with(name, |channel| {
                 if remembered {
-                    channel.remember(&frame, at);
+                    channel.remember(&frame, at, except);
                 }
                 // Mesh addition: under the channel's lock, so peers receive its events in this server's order...
                 self.relay(name, &frame, except, remembered, at);
@@ -454,7 +454,7 @@ impl App {
     pub(crate) fn deliver_relayed(&self, channel: &str, frame: Frame, except: Option<&str>, cache: bool, at: u64) {
         self.with(channel, |channel| {
             if cache {
-                channel.remember(&frame, at);
+                channel.remember(&frame, at, except);
             }
             channel.broadcast(&frame, except);
         });
@@ -523,6 +523,7 @@ impl App {
                     count: self.subscribed_connections(),
                 };
             }
+            Question::Unknown => return Reply::Unknown,
             Question::Facts {
                 prefix,
                 channels,
@@ -774,6 +775,17 @@ impl Session {
         let mut asks = false;
         let channel = self.app.enter(&name, |channel| {
             let joined = channel.subscribe(self.id.clone(), subscriber);
+            // Mesh addition: a connection subscribing again as another user left as the first, as `leave` tells...
+            if let Some(left) = &joined.replaced {
+                self.app.announce(|app| Envelope::Left {
+                    app,
+                    channel: name.clone(),
+                    user_id: left.user_id.clone(),
+                });
+                if left.cluster {
+                    channel.broadcast(&frame::member_removed(&name, &left.user_id), Some(self.id.as_str()));
+                }
+            }
             // Mesh addition: a user's first connection here joins them here...
             if joined.here
                 && let Some(member) = joined_here
@@ -864,7 +876,7 @@ impl Session {
         // Mesh addition: when this server took the event in, which its peers cache it with...
         let at = now_ms();
         let relay = |channel: &mut Channel| {
-            channel.remember(&frame, at);
+            channel.remember(&frame, at, Some(self.id.as_str()));
             // Mesh addition: under the channel's lock, so peers receive its events in this server's order...
             self.app.relay(&name, &frame, Some(self.id.as_str()), true, at);
             channel.broadcast(&frame, Some(self.id.as_str()))

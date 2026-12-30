@@ -251,7 +251,7 @@ async fn dial(mesh: Arc<Mesh>, address: SocketAddr, wanted: Arc<AtomicBool>, fir
                 return;
             }
             Err(refusal) => {
-                mesh.log.record(|| Activity::HandshakeRefused {
+                mesh.log.record_mesh(|| Activity::HandshakeRefused {
                     address,
                     reason: refusal.to_string(),
                 });
@@ -261,10 +261,10 @@ async fn dial(mesh: Arc<Mesh>, address: SocketAddr, wanted: Arc<AtomicBool>, fir
                 let warning = lock(&mesh.directory).answered(address, &peer.node, |node| mesh.is_up(node));
                 if let Some(Warning::ChangingNodes { address, before, after }) = warning {
                     mesh.log
-                        .record(|| Activity::AddressChangedNode { address, before, after });
+                        .record_mesh(|| Activity::AddressChangedNode { address, before, after });
                 }
                 // In its own task, so that stopping the dialer closes the link as stopping the server does...
-                let link = Arc::clone(&mesh).link(socket, peer.node.clone(), address);
+                let link = Arc::clone(&mesh).link(socket, peer.node.clone(), peer.version, address);
                 let settled = tokio::spawn(link).await.unwrap_or(false);
                 // Another link to the same node may have settled instead; redial once it's gone...
                 mesh.peers.unlinked(&peer.node).await;

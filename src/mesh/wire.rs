@@ -56,13 +56,25 @@ pub(crate) enum Question {
         /// Whether the answer carries each channel's cached event.
         cache: bool,
     },
+    /// A kind of question from a later protocol version. It is answered with [`Reply::Unknown`], so the asker
+    /// doesn't wait for its timeout.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Reply {
-    Connections { count: usize },
-    Facts { channels: BTreeMap<String, Facts> },
+    Connections {
+        count: usize,
+    },
+    Facts {
+        channels: BTreeMap<String, Facts>,
+    },
+    /// The empty answer to a question of an unknown kind, or a kind of reply from a later protocol version; it adds
+    /// nothing to any answer.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A message on a peer link. Unknown types decode as `Unknown`; unknown fields are ignored.
@@ -93,7 +105,6 @@ pub(crate) enum Envelope {
     },
     /// The arbiter settled the link, its `link`-th to this node or later: a link settled later has a higher one.
     Settled {
-        #[serde(default)]
         link: u64,
     },
     Refuse {
@@ -220,7 +231,7 @@ pub(crate) fn answer_chunks(id: u64, reply: Reply, max_bytes: usize) -> Vec<Enve
     let answer = |reply, last| Envelope::Answer { id, reply, last };
     let channels = match reply {
         Reply::Facts { channels } => channels,
-        reply @ Reply::Connections { .. } => return vec![answer(reply, true)],
+        reply @ (Reply::Connections { .. } | Reply::Unknown) => return vec![answer(reply, true)],
     };
     let base = encode(&answer(
         Reply::Facts {
@@ -280,11 +291,34 @@ mod tests {
         );
         assert_eq!(decode(r#"{"type":"bye","extra":true}"#).unwrap(), Envelope::Bye);
         assert_eq!(
-            decode(r#"{"type":"settled","extra":[1]}"#).unwrap(),
-            Envelope::Settled { link: 0 }
+            decode(r#"{"type":"settled","link":2,"extra":[1]}"#).unwrap(),
+            Envelope::Settled { link: 2 }
+        );
+        assert!(
+            decode(r#"{"type":"settled"}"#).is_err(),
+            "every v1 peer sends the link's order"
         );
         let proven = decode(r#"{"type":"proven","proof":"p","extra":1}"#).unwrap();
         assert_eq!(proven, Envelope::Proven { proof: "p".into() });
+    }
+
+    #[test]
+    fn unknown_question_and_reply_kinds_decode() {
+        assert_eq!(
+            decode(r#"{"type":"ask","id":4,"question":{"kind":"from_the_future","x":1}}"#).unwrap(),
+            Envelope::Ask {
+                id: 4,
+                question: Question::Unknown
+            }
+        );
+        assert_eq!(
+            decode(r#"{"type":"answer","id":4,"reply":{"kind":"from_the_future","x":1},"last":true}"#).unwrap(),
+            Envelope::Answer {
+                id: 4,
+                reply: Reply::Unknown,
+                last: true
+            }
+        );
     }
 
     fn member(n: usize, info: usize) -> Member {
@@ -407,6 +441,15 @@ mod tests {
                     ]),
                 },
                 last: false,
+            },
+            Envelope::Ask {
+                id: 4,
+                question: Question::Unknown,
+            },
+            Envelope::Answer {
+                id: 4,
+                reply: Reply::Unknown,
+                last: true,
             },
             Envelope::Bye,
         ];

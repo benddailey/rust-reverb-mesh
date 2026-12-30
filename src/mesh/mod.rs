@@ -219,11 +219,11 @@ impl Mesh {
     pub(crate) async fn accept(self: Arc<Self>, mut socket: PeerSocket, from: SocketAddr) {
         match handshake::accept(&mut socket, &self.identity, self.settings.timing.handshake_timeout).await {
             Ok(peer) => {
-                self.link(socket, peer.node, from).await;
+                self.link(socket, peer.node, peer.version, from).await;
             }
             // A dialer that reached itself stops dialing this address; nothing went wrong.
             Err(Refusal::Myself) => self.reached_itself(),
-            Err(refusal) => self.log.record(|| Activity::HandshakeRefused {
+            Err(refusal) => self.log.record_mesh(|| Activity::HandshakeRefused {
                 address: from,
                 reason: refusal.to_string(),
             }),
@@ -242,7 +242,7 @@ impl Mesh {
 
     /// Logs an entry that didn't resolve.
     fn resolve_failed(&self, entry: &PeerEntry, reason: String) {
-        self.log.record(|| Activity::ResolveFailed {
+        self.log.record_mesh(|| Activity::ResolveFailed {
             entry: format!("{}:{}", entry.host, entry.port),
             reason,
         });
@@ -332,9 +332,22 @@ impl Mesh {
     }
 
     /// Answers `from`'s question `id` with this server's own facts, on the link `link` it came by, in parts of about
-    /// `chunk_bytes`. A question about an app this server doesn't serve, or whose link has ended, goes unanswered.
+    /// `chunk_bytes`. A question about an app this server doesn't serve, or whose link has ended, goes unanswered. A
+    /// question of a kind this server doesn't know is answered empty, so the asker doesn't wait for its timeout.
     fn answer(&self, from: &NodeId, link: u64, id: u64, question: &Question) {
-        let (Question::Connections { app: app_id } | Question::Facts { app: app_id, .. }) = question;
+        let app_id = match question {
+            Question::Connections { app } | Question::Facts { app, .. } => app,
+            Question::Unknown => {
+                self.ignore(from, "a question of an unknown kind");
+                let empty = Envelope::Answer {
+                    id,
+                    reply: wire::Reply::Unknown,
+                    last: true,
+                };
+                self.peers.send_on(from, link, &empty);
+                return;
+            }
+        };
         let Some(app) = self.served(from, app_id, "a question") else {
             return;
         };
@@ -393,7 +406,7 @@ impl Mesh {
     }
 
     fn ignore(&self, from: &NodeId, what: &str) {
-        self.log.record(|| Activity::PeerIgnored {
+        self.log.record_mesh(|| Activity::PeerIgnored {
             node: from.clone(),
             what: what.to_owned(),
         });

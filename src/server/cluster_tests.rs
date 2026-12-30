@@ -995,6 +995,48 @@ async fn a_question_about_an_app_this_server_does_not_serve_goes_unanswered() {
 }
 
 #[tokio::test]
+async fn a_question_of_an_unknown_kind_is_answered_empty_and_logged() {
+    use futures_util::StreamExt as _;
+
+    let mut cluster = Cluster::start(1, |_, _, _| {}).await;
+    let me = fake_peer();
+    let (mut sink, mut stream) = link_by_hand(&cluster.nodes[0], &me).await.split();
+
+    // A question a later protocol version may ask...
+    let ask = r#"{"type":"ask","id":9,"question":{"kind":"from_the_future","app":"app"}}"#;
+    sink.send(Outgoing::Text(ask.into())).await.unwrap();
+
+    let answer = tokio::time::timeout(PATIENCE, async {
+        loop {
+            match stream.next().await {
+                Some(Ok(Incoming::Text(text))) => return crate::mesh::wire::decode(&text).unwrap(),
+                Some(Ok(_)) => {}
+                other => panic!("the link ended: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("an answer before the asker's timeout");
+    assert_eq!(
+        answer,
+        Envelope::Answer {
+            id: 9,
+            reply: Reply::Unknown,
+            last: true
+        }
+    );
+    let ignored = cluster
+        .first_logged(&[0], |activity| match activity {
+            Activity::PeerIgnored { node, what } => Some((node.clone(), what.clone())),
+            _ => None,
+        })
+        .await;
+    let (_, (node, what)) = ignored.expect("the question to be logged");
+    assert_eq!(node, me.node);
+    assert!(what.contains("unknown kind"), "{what}");
+}
+
+#[tokio::test]
 async fn a_peer_that_never_answers_holds_the_api_only_until_the_timeout() {
     let cluster = Cluster::start(1, |_, _, _| {}).await;
     let ask_timeout = Timing::fast().ask_timeout;
@@ -1432,6 +1474,28 @@ async fn subscription_succeeded_lists_members_from_every_server() {
     let mut ids: Vec<String> = presence["ids"].as_array().unwrap().iter().map(user_key).collect();
     ids.sort();
     assert_eq!(ids, ["1", "2", "3"]);
+}
+
+#[tokio::test]
+async fn subscribing_again_as_another_user_removes_the_first_on_every_server() {
+    let cluster = Cluster::start(2, |_, _, _| {}).await;
+    cluster.settled().await;
+    let mut here = join(&cluster.nodes[0], json!({ "user_id": 100 })).await;
+    let mut there = join(&cluster.nodes[1], json!({ "user_id": 200 })).await;
+    assert_eq!(member_change(&mut here).await, ("added", json!(200)));
+    let mut browser = join(&cluster.nodes[0], json!({ "user_id": 1 })).await;
+    assert_eq!(member_change(&mut here).await, ("added", json!(1)));
+    assert_eq!(member_change(&mut there).await, ("added", json!(1)));
+
+    let succeeded = browser.subscribe("presence-room", Some(json!({ "user_id": 2 }))).await;
+
+    assert_eq!(succeeded["event"], "pusher_internal:subscription_succeeded");
+    for observer in [&mut here, &mut there] {
+        assert_eq!(member_change(observer).await, ("removed", json!(1)));
+        assert_eq!(member_change(observer).await, ("added", json!(2)));
+    }
+    users_become(&cluster.nodes[1], &["100", "2", "200"]).await;
+    users_become(&cluster.nodes[0], &["100", "2", "200"]).await;
 }
 
 #[tokio::test]

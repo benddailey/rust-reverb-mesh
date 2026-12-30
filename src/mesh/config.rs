@@ -1,6 +1,7 @@
 //! Mesh settings: the `REVERB_SCALING` peer list, timings and sizes. Pure; nothing here reads the environment or DNS.
 
 use super::keys::{MeshKey, keys_from};
+use std::net::Ipv6Addr;
 use std::time::Duration;
 
 /// One `REVERB_SCALING` entry: a host (name or IP, kept as text) and a port.
@@ -23,6 +24,8 @@ fn parse_entry(entry: &str, default_port: u16) -> Result<PeerEntry, String> {
     let bad = |why: &str| format!("bad REVERB_SCALING entry \"{entry}\": {why}");
     let (host, port) = if let Some(rest) = entry.strip_prefix('[') {
         let (host, after) = rest.split_once(']').ok_or_else(|| bad("missing ]"))?;
+        host.parse::<Ipv6Addr>()
+            .map_err(|_| bad("not an IPv6 address inside [ ]"))?;
         match after {
             "" => (host, None),
             _ => (
@@ -31,7 +34,11 @@ fn parse_entry(entry: &str, default_port: u16) -> Result<PeerEntry, String> {
             ),
         }
     } else if entry.matches(':').count() > 1 {
-        (entry, None) // a bare IPv6 address has no port
+        // A bare IPv6 address has no port...
+        entry
+            .parse::<Ipv6Addr>()
+            .map_err(|_| bad("several colons, but not an IPv6 address; write [v6]:port for a port"))?;
+        (entry, None)
     } else {
         match entry.split_once(':') {
             Some((host, port)) => (host, Some(port)),
@@ -42,7 +49,11 @@ fn parse_entry(entry: &str, default_port: u16) -> Result<PeerEntry, String> {
         return Err(bad("missing host"));
     }
     let port = match port {
-        Some(port) => port.parse::<u16>().map_err(|_| bad("invalid port"))?,
+        Some(port) => port
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| bad("invalid port"))?,
         None => default_port,
     };
     Ok(PeerEntry {
@@ -187,6 +198,14 @@ mod tests {
         assert!(error.contains("a:99999"), "{error}");
         assert!(parse_scaling("a:", 8080).is_err());
         assert!(parse_scaling("[fd00::1", 8080).is_err());
+    }
+
+    #[test]
+    fn rejects_entries_that_arent_ipv6_with_several_colons_and_port_zero() {
+        for bad in ["a:b:c", "host:80:90", "[a:b:c]", "[host]:80", "a:0", "[fd00::1]:0"] {
+            let error = parse_scaling(bad, 8080).unwrap_err();
+            assert!(error.contains(bad), "{error}");
+        }
     }
 
     #[test]

@@ -139,6 +139,9 @@ pub(super) struct Joined {
     /// No other node has the subscriber's user, so the user is new to the channel: the other
     /// members are told.
     pub cluster: bool,
+    /// The member the connection's earlier subscription left as, when it subscribes again as
+    /// another user.
+    pub replaced: Option<Left>,
 }
 
 /// Mesh addition: a presence member whose last connection on this node left.
@@ -199,7 +202,10 @@ impl Channel {
     /// Mesh addition: as a [`Joined`], whose `here` says the subscriber joins as a new member on
     /// this node (which the other nodes are told), and `cluster` that they're new to every node.
     pub(super) fn subscribe(&mut self, socket: SocketId, subscriber: Subscriber) -> Joined {
-        self.unsubscribe(&socket);
+        // Mesh addition: subscribing again as another user leaves as the first...
+        let replaced = self
+            .unsubscribe(&socket)
+            .filter(|left| subscriber.user.as_ref() != Some(&user_key(&left.user_id)));
         let joins = self.kind == Kind::Presence
             && match &subscriber.user {
                 Some(user) => {
@@ -219,6 +225,7 @@ impl Channel {
         Joined {
             here: joins,
             cluster: joins && !elsewhere,
+            replaced,
         }
     }
 
@@ -388,11 +395,19 @@ impl Channel {
     }
 
     /// Remembers `frame` for later subscribers, if this is a cache channel. Mesh addition: with `at`, when the server
-    /// that accepted it took it in. Subscribers waiting on the other servers' answer have just received it, so they
-    /// wait no more.
-    pub(super) fn remember(&mut self, frame: &Frame, at: u64) {
-        if !matches!(self.cache, Cache::Off) {
-            self.cache = Cache::Event(frame.clone(), at);
+    /// that accepted it took it in. Subscribers waiting on the other servers' answer receive it as it is sent to every
+    /// subscriber but `except`, so they wait no more; `except` itself, if waiting, receives it here.
+    pub(super) fn remember(&mut self, frame: &Frame, at: u64, except: Option<&str>) {
+        if matches!(self.cache, Cache::Off) {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.cache, Cache::Event(frame.clone(), at));
+        if let Cache::Asking(waiting) = previous
+            && let Some(except) = except
+            && waiting.iter().any(|socket| socket.as_str() == except)
+            && let Some(subscriber) = self.subscribers.get(except)
+        {
+            subscriber.outbox.send(frame.clone());
         }
     }
 
@@ -749,7 +764,8 @@ mod tests {
             subscribe_at(&mut channel, "1.1", json!({ "user_id": 9 }), 12),
             Joined {
                 here: true,
-                cluster: false
+                cluster: false,
+                replaced: None
             }
         );
         assert_eq!(channel.user_ids(), [json!(9)]);
@@ -769,6 +785,40 @@ mod tests {
         assert_eq!(channel.remote_leave(&n(1), &json!(9)), None);
         assert_eq!(channel.remote_leave(&n(2), &json!(9)), Some(json!(9)));
         assert!(channel.user_ids().is_empty());
+    }
+
+    #[test]
+    fn subscribing_again_as_another_user_leaves_as_the_first() {
+        let mut channel = Channel::new("presence-team.1");
+        channel.remote_join(&n(1), member(json!({ "user_id": 2 }), 10));
+        assert_eq!(
+            subscribe_at(&mut channel, "1.1", json!({ "user_id": 1 }), 11).replaced,
+            None
+        );
+
+        let joined = subscribe_at(&mut channel, "1.1", json!({ "user_id": 2 }), 12);
+        assert_eq!(
+            joined.replaced,
+            Some(Left {
+                user_id: json!(1),
+                cluster: true
+            })
+        );
+        assert!(joined.here && !joined.cluster);
+
+        // The same user again replaces nothing; another node's user leaves this node only...
+        assert_eq!(
+            subscribe_at(&mut channel, "1.1", json!({ "user_id": 2 }), 13).replaced,
+            None
+        );
+        assert_eq!(
+            subscribe_at(&mut channel, "1.1", json!({ "user_id": 3 }), 14).replaced,
+            Some(Left {
+                user_id: json!(2),
+                cluster: false
+            })
+        );
+        assert_eq!(channel.user_ids().len(), 2);
     }
 
     #[test]
@@ -903,7 +953,7 @@ mod tests {
         let mut channel = Channel::new("cache-prices");
         let (_, mut inbox) = waiting(&mut channel, "1.1");
         let live: Frame = r#"{"event":"Live","channel":"cache-prices"}"#.into();
-        channel.remember(&live, 5);
+        channel.remember(&live, 5, None);
 
         channel.answer_cache(
             "cache-prices",
@@ -915,6 +965,21 @@ mod tests {
 
         assert!(received(&mut inbox).is_empty());
         assert_eq!(channel.replay("cache-prices"), Some(live));
+    }
+
+    #[test]
+    fn a_waiting_subscriber_the_event_that_ends_the_wait_excludes_still_receives_it() {
+        let mut channel = Channel::new("cache-prices");
+        let (_, mut sender_inbox) = waiting(&mut channel, "1.1");
+        let (_, mut other_inbox) = waiting(&mut channel, "2.2");
+        let live: Frame = r#"{"event":"Live","channel":"cache-prices"}"#.into();
+
+        // As publishing does: remember, then send to everyone but the sender...
+        channel.remember(&live, 5, Some("1.1"));
+        channel.broadcast(&live, Some("1.1"));
+
+        assert_eq!(received(&mut sender_inbox), [live.as_str()]);
+        assert_eq!(received(&mut other_inbox), [live.as_str()]);
     }
 
     #[test]
@@ -939,7 +1004,8 @@ mod tests {
             subscribe_at(&mut channel, "1.1", json!({}), 11),
             Joined {
                 here: true,
-                cluster: true
+                cluster: true,
+                replaced: None
             }
         );
 

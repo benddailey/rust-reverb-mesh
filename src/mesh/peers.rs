@@ -73,6 +73,8 @@ enum NodeState {
     /// link settles first, which a node that said `Bye` on it never does.
     Lost {
         link: u64,
+        /// The order the arbiter gave the lost link, so a `Settled` for an earlier link, read late, can't settle it.
+        order: u64,
         bye: bool,
     },
 }
@@ -88,6 +90,14 @@ impl NodeState {
         match self {
             NodeState::Linked(link) => link.bye,
             NodeState::Lost { bye, .. } => *bye,
+        }
+    }
+
+    /// The order the arbiter gave the node's last settled link, open, closing or ended.
+    fn order(&self) -> u64 {
+        match self {
+            NodeState::Linked(link) => link.order,
+            NodeState::Lost { order, .. } => *order,
         }
     }
 
@@ -193,7 +203,7 @@ impl Peers {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 link.closer.close("queue overflow");
-                self.0.log.record(|| Activity::PeerOverflow { node: node.clone() });
+                self.0.log.record_mesh(|| Activity::PeerOverflow { node: node.clone() });
                 false
             }
             Err(mpsc::error::TrySendError::Closed(_)) => false,
@@ -278,12 +288,13 @@ impl Peers {
             return Err(Unsettled::SaidBye);
         }
         let existing = nodes.get(node).and_then(NodeState::link);
+        let existing_order = nodes.get(node).map(NodeState::order);
         let id = self.0.next_link.fetch_add(1, Ordering::Relaxed);
         let order = match side {
             Side::Arbiter if existing.is_some_and(Link::is_open) => return Err(Unsettled::Duplicate),
             Side::Arbiter => id,
             // Links can settle here in another order than the arbiter settled them...
-            Side::Other { order } if existing.is_some_and(|existing| existing.order > order) => {
+            Side::Other { order } if existing_order.is_some_and(|existing| existing > order) => {
                 return Err(Unsettled::Stale);
             }
             Side::Other { order } => order,
@@ -325,8 +336,8 @@ impl Peers {
         let mut nodes = self.nodes();
         let crashed = match nodes.get(node) {
             Some(NodeState::Linked(link)) if link.id == id => {
-                let bye = link.bye;
-                nodes.insert(node.clone(), NodeState::Lost { link: id, bye });
+                let (bye, order) = (link.bye, link.order);
+                nodes.insert(node.clone(), NodeState::Lost { link: id, order, bye });
                 !bye
             }
             _ => false,
@@ -642,6 +653,25 @@ mod tests {
         ));
         assert!(!later.closer.is_closed());
         assert!(peers.is_current(&node, later.id));
+    }
+
+    #[tokio::test]
+    async fn a_lost_link_keeps_the_order_the_arbiter_gave_it() {
+        let peers = Peers::new(Log::default());
+        let node = NodeId::random();
+        let Ok(later) = peers.settle(&node, Side::Other { order: 5 }, 8, Vec::new()) else {
+            panic!("the link settles");
+        };
+        later.closer.close("closed by peer");
+        assert!(peers.remove(&node, later.id));
+
+        // The arbiter's `Settled` for a link it settled before the lost one is read only now...
+        assert!(matches!(
+            peers.settle(&node, Side::Other { order: 4 }, 8, Vec::new()),
+            Err(Unsettled::Stale)
+        ));
+        assert!(!peers.is_current(&node, later.id));
+        assert!(peers.settle(&node, Side::Other { order: 6 }, 8, Vec::new()).is_ok());
     }
 
     #[tokio::test]

@@ -28,7 +28,7 @@ pub(crate) fn merge(local: Facts, replies: impl IntoIterator<Item = Facts>) -> F
 pub(crate) fn merge_channels(local: Reply, replies: Vec<Reply>) -> BTreeMap<String, Facts> {
     let mut merged = match local {
         Reply::Facts { channels } => channels,
-        Reply::Connections { .. } => BTreeMap::new(),
+        Reply::Connections { .. } | Reply::Unknown => BTreeMap::new(),
     };
     for reply in replies {
         let Reply::Facts { channels } = reply else {
@@ -50,7 +50,7 @@ pub(crate) fn add_connections(local: Reply, replies: Vec<Reply>) -> usize {
         .chain(replies)
         .map(|reply| match reply {
             Reply::Connections { count } => count,
-            Reply::Facts { .. } => 0,
+            Reply::Facts { .. } | Reply::Unknown => 0,
         })
         .sum()
 }

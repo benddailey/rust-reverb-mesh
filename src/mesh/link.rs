@@ -17,8 +17,15 @@ use super::{Activity, Mesh, NodeId};
 const CLOSE_WITHIN: Duration = Duration::from_millis(250);
 
 impl Mesh {
-    /// Settles the link to `peer` and runs it until it closes. Returns whether it settled.
-    pub(super) async fn link(self: Arc<Self>, socket: PeerSocket, peer: NodeId, address: SocketAddr) -> bool {
+    /// Settles the link to `peer`, which speaks protocol `version` on it, and runs it until it closes. Returns whether
+    /// it settled.
+    pub(super) async fn link(
+        self: Arc<Self>,
+        socket: PeerSocket,
+        peer: NodeId,
+        version: u32,
+        address: SocketAddr,
+    ) -> bool {
         let _running = self.running.subscribe();
         let (mut sink, mut stream) = socket.split();
         let capacity = self.settings.queue_capacity;
@@ -55,9 +62,10 @@ impl Mesh {
             }
         };
 
-        self.log.record(|| Activity::PeerConnected {
+        self.log.record_mesh(|| Activity::PeerConnected {
             node: peer.clone(),
             address,
+            version,
         });
         let writer = tokio::spawn(write(
             sink,
@@ -70,7 +78,7 @@ impl Mesh {
         if self.peers.remove(&peer, link.id) {
             self.start_grace(peer.clone(), link.id, self.settings.timing.crash_grace);
         }
-        self.log.record(|| Activity::PeerLost {
+        self.log.record_mesh(|| Activity::PeerLost {
             node: peer.clone(),
             reason,
         });
