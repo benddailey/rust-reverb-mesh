@@ -68,6 +68,16 @@ pub(super) fn signed_query_with(
     query
 }
 
+/// Mesh addition: raises this test process's limit on open files once, as `reverb:start` does, since the tests'
+/// servers and browsers share it, and runners often start processes with a limit of 1,024.
+pub(super) fn raise_open_file_limit() {
+    #[cfg(unix)]
+    {
+        static RAISED: std::sync::Once = std::sync::Once::new();
+        RAISED.call_once(super::commands::raise_open_file_limit);
+    }
+}
+
 struct Server {
     address: std::net::SocketAddr,
     router: Router,
@@ -80,6 +90,7 @@ impl Server {
 
     /// A server with `front` in front of its routes.
     async fn behind(front: Front, configure: impl FnOnce(&mut Settings)) -> Self {
+        raise_open_file_limit();
         let mut settings = Settings::new("app", "key", SECRET);
         configure(&mut settings);
         let reverb = Reverb {
@@ -527,10 +538,11 @@ async fn a_connection_that_stops_reading_doesnt_hold_up_the_others() {
 }
 
 // Mesh addition: the other half of the test above, which only shows the others keep up. A connection that stops
-// reading is closed once more than `OUTBOX_CAPACITY` (1,024) messages wait for it.
+// reading is closed once more than `OUTBOX_CAPACITY` (1,024) messages wait for it, behind what its socket's send
+// buffer holds; that buffer's size is the host's, so events are published until the server closes the connection.
 #[tokio::test]
 async fn a_connection_that_stops_reading_is_closed_by_the_server() {
-    const EVENTS: usize = 1_600;
+    const MAX_EVENTS: usize = 20_000;
     let server = Server::start(|_| {}).await;
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.set_recv_buffer_size(4096).unwrap();
@@ -549,12 +561,25 @@ async fn a_connection_that_stops_reading_is_closed_by_the_server() {
     reading.subscribe("orders", None).await;
 
     let data = "x".repeat(9000);
-    for _ in 0..EVENTS {
+    let started = std::time::Instant::now();
+    let mut published = 0;
+    loop {
         let (status, _) = server
             .publish(json!({ "name": "Tick", "channel": "orders", "data": data }))
             .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(reading.receive().await["event"], "Tick");
+        published += 1;
+        if published % 100 == 0 {
+            let (_, body) = server.request("GET", "/apps/app/connections", None).await;
+            if body == json!({ "connections": 1 }) {
+                break;
+            }
+            assert!(
+                published < MAX_EVENTS && started.elapsed() < Duration::from_secs(60),
+                "the stalled browser was never closed after {published} events"
+            );
+        }
     }
 
     // The server has closed the stalled browser. Reading what it buffered ends with the close, well short of every
@@ -570,7 +595,7 @@ async fn a_connection_that_stops_reading_is_closed_by_the_server() {
     })
     .await;
     assert!(ended.is_ok(), "the stalled browser was never closed");
-    assert!(received < EVENTS, "the stalled browser got all {received} events");
+    assert!(received < published, "the stalled browser got all {received} events");
 }
 
 #[tokio::test]

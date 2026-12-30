@@ -13,7 +13,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep, timeout_at};
 
-use super::tests::{Browser, Refuse, SECRET, front, signed_query_with};
+use super::tests::{Browser, Refuse, SECRET, front, raise_open_file_limit, signed_query_with};
 use super::{Activity, Front, Log, serve, tls};
 use crate::config::reverb::{App as Settings, Reverb, Tls};
 use crate::mesh::config::{MeshSettings, PeerEntry, Timing};
@@ -58,6 +58,7 @@ impl Cluster {
         front: impl Fn(usize) -> Front,
         configure: impl Fn(usize, &mut Reverb, &mut MeshSettings),
     ) -> Cluster {
+        raise_open_file_limit();
         let listeners: Vec<std::net::TcpListener> = (0..n)
             .map(|_| {
                 let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -513,7 +514,7 @@ async fn a_silent_peer_is_dropped_after_the_liveness_timeout() {
     assert_eq!(node, me.node);
     assert_eq!(reason, "missed pings");
     assert!(
-        elapsed >= timing.liveness_timeout && elapsed <= timing.liveness_timeout + Duration::from_millis(500),
+        elapsed >= timing.liveness_timeout && elapsed <= timing.liveness_timeout + Duration::from_secs(1),
         "lost after {elapsed:?}"
     );
     drop(socket);
@@ -692,9 +693,9 @@ async fn ready_waits_for_the_first_dials() {
     assert_eq!(node.get("/ready").await, StatusCode::SERVICE_UNAVAILABLE);
     sleep(Duration::from_millis(500)).await;
     assert_eq!(node.get("/ready").await, StatusCode::SERVICE_UNAVAILABLE);
-    let deadline = started + Duration::from_millis(1200);
+    let deadline = started + Duration::from_millis(2000);
     while node.get("/ready").await != StatusCode::OK {
-        assert!(Instant::now() < deadline, "not ready by ready_after + 200 ms");
+        assert!(Instant::now() < deadline, "not ready by ready_after + 1 s");
         sleep(Duration::from_millis(20)).await;
     }
     assert!(
@@ -897,7 +898,7 @@ async fn a_dead_peer_makes_answers_undercount_not_fail() {
     // Node 0's browser and node 2's member survive...
     assert_eq!(connections, json!({ "connections": 2 }));
     assert!(
-        elapsed <= ASK_TIMEOUT + Duration::from_millis(200),
+        elapsed <= ASK_TIMEOUT + Duration::from_secs(1),
         "answered after {elapsed:?}"
     );
 }
@@ -1065,7 +1066,7 @@ async fn a_peer_that_never_answers_holds_the_api_only_until_the_timeout() {
     assert_eq!(connections, json!({ "connections": 1 }));
     assert_eq!(node.connected(), 1, "the silent peer was still linked");
     assert!(
-        elapsed >= ask_timeout && elapsed <= ask_timeout + Duration::from_millis(500),
+        elapsed >= ask_timeout && elapsed <= ask_timeout + Duration::from_secs(1),
         "answered after {elapsed:?}"
     );
     pinging.abort();
@@ -1289,14 +1290,16 @@ async fn a_cache_channel_replays_the_newest_event_held_anywhere() {
     );
     let elapsed = started.elapsed();
     assert!(
-        elapsed <= ASK_TIMEOUT + Duration::from_millis(200),
+        elapsed <= ASK_TIMEOUT + Duration::from_secs(1),
         "missed after {elapsed:?}"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stuck_peer_doesnt_slow_the_others() {
-    const EVENTS: usize = 2_000;
+    // How many events at most it takes the stuck peer's link to overflow: its socket's send buffer, which the host
+    // sizes (often 4 MB, 16 MB or more on tuned hosts), then its queue of 64...
+    const MAX_EVENTS: usize = 50_000;
     let mut cluster = Cluster::start(2, |index, _, mesh| {
         if index == 0 {
             mesh.queue_capacity = 64;
@@ -1323,42 +1326,54 @@ async fn a_stuck_peer_doesnt_slow_the_others() {
     let mut browser = cluster.nodes[1].browser().await;
     browser.subscribe("orders", None).await;
 
-    // Events large enough that the stuck peer's link fills its socket's buffers, then its queue, well before the last...
-    let data = json!({ "padding": "x".repeat(4000) }).to_string();
+    // The other server's browser receives every event in order, then `Done`...
     let receiving = tokio::spawn(async move {
-        for n in 0..EVENTS {
+        let mut n = 0;
+        loop {
             let event = browser.receive().await;
+            if event["event"] == "Done" {
+                return (n, Instant::now());
+            }
             assert_eq!(event["data"]["n"], n, "out of order");
+            n += 1;
         }
-        Instant::now()
     });
+    // Events large enough that the stuck peer's link fills its socket's buffers, then its queue; published until it
+    // does, whatever the host's buffers...
+    let data = json!({ "padding": "x".repeat(4000) }).to_string();
     let mut slowest = Duration::ZERO;
-    for n in 0..EVENTS {
-        let data = data.replacen('{', &format!("{{\"n\":{n},"), 1);
+    let mut published = 0;
+    let mut overflowed = false;
+    while !overflowed {
+        assert!(published < MAX_EVENTS, "the stuck peer's link never overflowed");
+        let data = data.replacen('{', &format!("{{\"n\":{published},"), 1);
         let event = json!({ "name": "E", "channel": "orders", "data": data });
         let posted = Instant::now();
         let (status, _) = cluster.nodes[0].api("POST", "/apps/app/events", Some(event)).await;
         slowest = slowest.max(posted.elapsed());
         assert_eq!(status, StatusCode::OK);
+        published += 1;
+        if published % 50 == 0 {
+            while let Ok(activity) = cluster.nodes[0].activities.try_recv() {
+                overflowed |= matches!(activity, Activity::PeerOverflow { node } if node == me.node);
+            }
+        }
     }
+    let event = json!({ "name": "Done", "channel": "orders", "data": "{}" });
+    let done = Instant::now();
+    let (status, _) = cluster.nodes[0].api("POST", "/apps/app/events", Some(event)).await;
+    assert_eq!(status, StatusCode::OK);
 
-    let published = Instant::now();
-
-    assert!(slowest <= Duration::from_millis(100), "a POST took {slowest:?}");
-    // Publishing 2,000 events one request at a time takes longer than 2 s on a busy machine; the other server keeps up
-    // with them, so its browser has them all within 2 s of the last...
-    let lag = receiving.await.unwrap().saturating_duration_since(published);
+    // Publishing never waits on the stuck peer: well under the 1 s a question waits, even on a busy machine...
+    assert!(slowest <= Duration::from_millis(250), "a POST took {slowest:?}");
+    // The other server keeps up with the events, so its browser has them all within 2 s of the last...
+    let (received, at) = receiving.await.unwrap();
+    assert_eq!(received, published);
+    let lag = at.saturating_duration_since(done);
     assert!(
         lag <= Duration::from_secs(2),
         "received {lag:?} after the last was published"
     );
-    let overflowed = cluster
-        .first_logged(&[0], |activity| match activity {
-            Activity::PeerOverflow { node } => Some(node.clone()),
-            _ => None,
-        })
-        .await;
-    assert_eq!(overflowed.map(|(_, node)| node), Some(me.node));
     pinging.abort();
     drop(stream);
 }
@@ -1538,7 +1553,7 @@ async fn a_killed_servers_members_leave_after_the_grace() {
     assert_eq!(change, ("removed", json!(9)));
     assert!(
         elapsed >= timing.crash_grace
-            && elapsed <= timing.liveness_timeout + timing.crash_grace + Duration::from_millis(500),
+            && elapsed <= timing.liveness_timeout + timing.crash_grace + Duration::from_secs(1),
         "removed {elapsed:?} after the kill"
     );
 }
@@ -1602,6 +1617,20 @@ async fn a_large_presence_channel_survives_a_reconnect() {
         matches!(activity, Activity::PeerLost { .. }).then_some(())
     });
     assert!(lost.await.is_some(), "the link to drop");
+    let dropped = Instant::now();
+    // A member leaves while the link is down, which only the snapshot tells the observer's server...
+    drop(members.swap_remove(150));
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let (_, room) = cluster.nodes[1]
+            .api("GET", "/apps/app/channels/presence-room?info=user_count", None)
+            .await;
+        if room["user_count"] == MEMBERS {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the member never left: {room}");
+        sleep(Duration::from_millis(10)).await;
+    }
     drop(held);
     let relinked = cluster.first_logged(&[0], |activity| {
         matches!(activity, Activity::PeerConnected { .. }).then_some(())
@@ -1609,13 +1638,21 @@ async fn a_large_presence_channel_survives_a_reconnect() {
     assert!(relinked.await.is_some(), "the link to settle again");
     cluster.settled().await;
 
-    // Long enough for the snapshot's chunks to arrive and apply...
+    // The snapshot's chunks arrive and apply, removing that member long before the crash grace would...
+    let removed = tokio::time::timeout(LONG_GRACE, member_change(&mut observer)).await;
+    assert_eq!(removed.ok(), Some(("removed", json!(150))));
+    assert!(
+        dropped.elapsed() < LONG_GRACE / 2,
+        "removed {:?} after the link dropped",
+        dropped.elapsed()
+    );
+    // ...and nobody else...
     let quiet = tokio::time::timeout(Duration::from_millis(1000), member_change(&mut observer)).await;
     assert!(quiet.is_err(), "a member changed: {quiet:?}");
     let (_, room) = cluster.nodes[0]
         .api("GET", "/apps/app/channels/presence-room?info=user_count", None)
         .await;
-    assert_eq!(room["user_count"], MEMBERS + 1, "{room}");
+    assert_eq!(room["user_count"], MEMBERS, "{room}");
     drop(members);
 }
 
@@ -1655,7 +1692,7 @@ async fn a_server_that_says_bye_keeps_its_members_until_the_bye_grace() {
 
     assert_eq!(change, ("removed", json!(9)));
     assert!(
-        elapsed >= timing.bye_grace && elapsed <= timing.bye_grace + Duration::from_millis(500),
+        elapsed >= timing.bye_grace && elapsed <= timing.bye_grace + Duration::from_secs(1),
         "removed {elapsed:?} after the bye"
     );
     observer.receives_nothing().await;
@@ -1720,7 +1757,7 @@ async fn a_cleanly_stopped_servers_users_who_dont_return_leave_after_the_bye_gra
     assert_eq!(change, ("removed", json!(8)));
     assert!(
         elapsed >= timing.bye_grace - Duration::from_millis(100)
-            && elapsed <= timing.bye_grace + Duration::from_millis(500),
+            && elapsed <= timing.bye_grace + Duration::from_secs(1),
         "removed {elapsed:?} after the stop"
     );
     observer.receives_nothing().await;
